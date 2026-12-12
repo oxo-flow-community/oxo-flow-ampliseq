@@ -162,7 +162,9 @@ sidle_ref_tax_custom = ""      # headerless db taxonomy txt (seq-id \t lineage) 
 sidle_ref_seq_custom = ""      # unaligned db sequences fasta (matching sidle_ref_tax_custom ids)
 sidle_ref_aln_custom = ""      # optional aligned db fasta — enables fragment/seq reconstruction
 sidle_ref_tree_custom = ""     # optional SEPP reference tree qza (Greengenes 13_8 / SILVA 128) — enables tree reconstruction
-sidle_regions = ""             # comma-separated region names, e.g. "V4,V1V3"
+# Non-empty placeholder: the validator statically rejects empty scatter
+# domains; execution stays gated by the sidle rules when conditions.
+sidle_regions = "V4"             # comma-separated region names, e.g. "V4,V1V3"
 sidle_trim_lengths = ""        # comma-separated trim lengths, positionally aligned with sidle_regions
 sidle_fw_primers = ""          # comma-separated forward primers, positionally aligned with sidle_regions
 sidle_rv_primers = ""          # comma-separated reverse primers, positionally aligned with sidle_regions
@@ -3443,7 +3445,7 @@ memory = "3G"
 [[rules]]
 name = "sidle_trim"
 description = "Trim DADA2 ASVs to each region's amplicon length (q2-sidle trim-dada2-posthoc)"
-when = "config.sidle_ref_tax_custom != \"\""
+when = "config.sidle_ref_tax_custom != \"\" && config.sidle_regions != \"\""
 scatter = { variable = "region", values_from = "config.sidle_regions" }
 input = [
     "intermediates/sidle/asv/table.qza",
@@ -3484,7 +3486,7 @@ memory = "3G"
 [[rules]]
 name = "sidle_dbextract"
 description = "Extract regional reads from the SIDLE reference and prepare kmers"
-when = "config.sidle_ref_tax_custom != \"\""
+when = "config.sidle_ref_tax_custom != \"\" && config.sidle_regions != \"\""
 scatter = { variable = "region", values_from = "config.sidle_regions" }
 input = ["intermediates/sidle/db_filtered_sequences.qza"]
 output = [
@@ -3524,7 +3526,7 @@ memory = "8G"
 [[rules]]
 name = "sidle_align"
 description = "Align regional ASV sequences against regional reference kmers"
-when = "config.sidle_ref_tax_custom != \"\""
+when = "config.sidle_ref_tax_custom != \"\" && config.sidle_regions != \"\""
 scatter = { variable = "region", values_from = "config.sidle_regions" }
 input = [
     "intermediates/sidle/trimmed/{region}_rep-seqs.qza",
