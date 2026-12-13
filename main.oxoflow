@@ -198,7 +198,7 @@ shell = '''
 tags = ["rename", "preprocessing"]
 
 [rules.environment]
-singularity = "docker://quay.io/nf-core/ubuntu:20.04"
+conda = "envs/ubuntu2004.yaml"
 
 [rules.resources]
 threads = 1
@@ -224,7 +224,7 @@ shell = "fastqc --quiet --threads {threads} --memory 1536 -o results/fastqc {inp
 tags = ["qc"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/fastqc:0.12.1--hdfd78af_0"
+conda = "envs/fastqc.yaml"
 
 [rules.resources]
 threads = 2
@@ -272,7 +272,7 @@ fi
 tags = ["trimming"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/cutadapt:5.2--py311haab0aaa_0"
+conda = "envs/cutadapt.yaml"
 
 [rules.resources]
 threads = 6
@@ -294,7 +294,7 @@ shell = "python3 scripts/cutadapt_summary.py paired_end {input} > {output[0]}"
 tags = ["summary"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/python:3.8.3"
+conda = "envs/cutadapt-summary.yaml"
 
 [rules.resources]
 threads = 1
@@ -382,7 +382,7 @@ shell = "python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trun
 tags = ["dada2"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/pandas:1.1.5"
+conda = "envs/pandas.yaml"
 
 [rules.resources]
 threads = 1
@@ -398,7 +398,7 @@ shell = "python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trun
 tags = ["dada2"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/pandas:1.1.5"
+conda = "envs/pandas.yaml"
 
 [rules.resources]
 threads = 1
@@ -903,7 +903,7 @@ echo "All entries: file:[https://ndownloader.figshare.com/files/64711203, https:
 tags = ["reference"]
 
 [rules.environment]
-singularity = "docker://quay.io/nf-core/ubuntu:20.04"
+conda = "envs/ubuntu2004.yaml"
 
 [rules.resources]
 threads = 1

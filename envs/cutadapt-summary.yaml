@@ -1,0 +1,11 @@
+# CUTADAPT_SUMMARY env (upstream module image
+# quay.io/biocontainers/python:3.8.3). scripts/cutadapt_summary.py is
+# stdlib-only (os, re, sys), so the image's Python is the whole env.
+# Channel NAMES only (no mirror URLs): CN users point their conda config
+# at a domestic mirror, international users use the defaults.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.8.3

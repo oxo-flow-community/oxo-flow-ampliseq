@@ -1,0 +1,19 @@
+# Ubuntu 20.04 base image (quay.io/nf-core/ubuntu:20.04) as conda packages.
+# The two default-path rules that ran in it (rename_raw_data_files,
+# format_taxonomy) need only POSIX shell tools: ln/test, cp/mkdir/head,
+# file, grep and gunzip. Pins follow the 20.04 base image: coreutils 8.30,
+# bash 5.0.018, grep 3.4, gzip 1.10, file 5.38. conda-forge does not index
+# grep 3.4 / file 5.38 (its oldest builds are 3.9 / 5.39), so the closest
+# published builds are pinned instead.
+# Channel NAMES only (no mirror URLs): CN users point their conda config
+# at a domestic mirror, international users use the defaults.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - coreutils=8.30
+  - bash=5.0.018
+  - grep=3.9
+  - gzip=1.10
+  - file=5.39
