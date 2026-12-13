@@ -72,14 +72,14 @@ cd oxo-flow-ampliseq
 - **Compute** — up to **10 CPUs / 20 GB** per rule: `dada2_denoising`
   (48 h time limit) and `dada2_taxonomy` (24 h time limit). Most rules need
   1–6 CPUs / 1–6 GB (FastQC, cutadapt, DADA2 quality/stats, QIIME2 imports).
-- **Tool delivery** — containers with **pinned images** for the container
-  rules (Docker or Singularity at runtime); the remaining tool families —
-  the DADA2/ITSX chain incl. the length filter, the metadata and
-  merge-stats helpers, phyloseq/TSE objects, SBDI export, the pplacetax
-  formatter, MultiQC and the summary report — resolve from the pinned
-  conda environment files under `envs/` (named per-row in the fidelity
-  table). The host additionally needs `curl` for the
-  taxonomy-database download rule and network access to figshare.
+- **Tool delivery** — the default 16S path is fully conda-resolved: every
+  rule it executes (renaming, FastQC, cutadapt + summary, DADA2, taxonomy
+  reformatting, MultiQC) reads a pinned conda environment file under
+  `envs/` (named per-row in the fidelity table). The optional branches —
+  QIIME2/PPLACE/Kraken2/SINTAX/VSEARCH-LCA/PICRUSt/SIDLE/ITSx — still run
+  from pinned container images and need Docker or Singularity at runtime.
+  The host additionally needs `curl` for the taxonomy-database download
+  rule and network access to figshare.
 
 ## Usage
 
@@ -207,13 +207,13 @@ in `NOTICE.md`.
 
 | Upstream process/rule | oxo-flow rule | Tool (version) | Notes |
 |---|---|---|---|
-| RENAME_RAW_DATA_FILES | `rename_raw_data_files` | nf-core/ubuntu 20.04 | identical command (soft links). Upstream 3.0.0 (#1092) moved the process to the Seqera lock image `community.wave.seqera.io/library/bash_coreutils:25e9437236fbb54f`; the port keeps the live-tested `quay.io/nf-core/ubuntu:20.04` pin (documented deviation, see below) |
-| FASTQC | `fastqc` | fastqc 0.12.1 | identical command; upstream publishes only `*.html` — the port also declares the `*.zip` files because MultiQC consumes them |
-| CUTADAPT_BASIC | `cutadapt` | cutadapt 5.2 | identical `ext.args` (`-O 3 -e 0.1 -g/-G --discard-untrimmed`) |
-| CUTADAPT_SUMMARY | `cutadapt_summary` | python 3.8.3 | `bin/cutadapt_summary.py` (`paired_end` mode) — the 2.18.0 and 3.1.0 bin scripts are byte-identical; the port additionally applies `os.path.basename()` to the sample-key split so workdir-prefixed paths (`work/cutadapt/S1.basic_1.fastq.gz`) normalize to the same `S1` keys `merge_stats` uses (same key-normalization rationale as the `dada2_filtntrim` `ID` column deviation) |
+| RENAME_RAW_DATA_FILES | `rename_raw_data_files` | nf-core/ubuntu 20.04 (envs/ubuntu2004.yaml) | identical command (soft links). Upstream 3.0.0 (#1092) moved the process to the Seqera lock image `community.wave.seqera.io/library/bash_coreutils:25e9437236fbb54f`; the port reproduces the live-tested `quay.io/nf-core/ubuntu:20.04` tool set in `envs/ubuntu2004.yaml` (documented deviation, see below) |
+| FASTQC | `fastqc` | fastqc 0.12.1 (envs/fastqc.yaml) | identical command; upstream publishes only `*.html` — the port also declares the `*.zip` files because MultiQC consumes them |
+| CUTADAPT_BASIC | `cutadapt` | cutadapt 5.2 (envs/cutadapt.yaml) | identical `ext.args` (`-O 3 -e 0.1 -g/-G --discard-untrimmed`) |
+| CUTADAPT_SUMMARY | `cutadapt_summary` | python 3.8.3 (envs/cutadapt-summary.yaml) | `bin/cutadapt_summary.py` (`paired_end` mode) — the 2.18.0 and 3.1.0 bin scripts are byte-identical; the port additionally applies `os.path.basename()` to the sample-key split so workdir-prefixed paths (`work/cutadapt/S1.basic_1.fastq.gz`) normalize to the same `S1` keys `merge_stats` uses (same key-normalization rationale as the `dada2_filtntrim` `ID` column deviation) |
 | CUTADAPT_SUMMARY_MERGE | `cutadapt_summary_merge` | — | copy action |
 | DADA2_QUALITY1 / DADA2_QUALITY2 | `dada2_quality_fw`, `dada2_quality_rv`, `dada2_quality_fw_preprocessed`, `dada2_quality_rv_preprocessed` | r-base 4.2 / dada2 1.26.0 (envs/dada2.yaml pins; the upstream module env pins bioconductor-dada2 1.38.0 / r-base 4.5.2) | upstream runs the same process twice per stage with different prefixes; the port splits each into one rule per prefix |
-| TRUNCLEN | `trunclen_fw`, `trunclen_rv` | pandas 1.1.5 | verbatim `bin/trunclen.py` |
+| TRUNCLEN | `trunclen_fw`, `trunclen_rv` | pandas 1.1.5 (envs/pandas.yaml) | verbatim `bin/trunclen.py` |
 | DADA2_FILTNTRIM | `dada2_filtntrim` | dada2 1.26.0 | identical `filterAndTrim` args; args file renamed `{sample}.filterAndTrim.args.txt` (all oxo-flow rules share one workdir, upstream name would collide); `ID` column uses the file basename so read-tracking sample names match upstream |
 | DADA2_ERR | `dada2_err` | dada2 1.26.0 | identical `learnErrors` args + `checkConvergence`/`plotErrors` outputs |
 | DADA2_DENOISING | `dada2_denoising` | dada2 1.26.0 | identical `dada` (incl. `getDadaOpt` defaults) + `mergePairs` + `makeSequenceTable`; `params.sample_inference` wired to `pool =` (upstream only records it in the args file); default `pooled` adopted from upstream 3.0.0 (#1027, upstream `main.nf` `sample_inference: String = 'pooled'`; the `pool =` mapping matches `conf/modules.config` pseudo/TRUE/FALSE); retries=3 (upstream `error_retry`), 48h limit (`process_long`) |
@@ -249,7 +249,7 @@ in `NOTICE.md`.
 | softwareVersionsToYAML + `versions.yml` collection (`pipeline_info/nf_core_ampliseq_software_mqc_versions.yml`, mixed into MultiQC inputs) | engine-native export: `oxo-flow report --versions-yml <file> main.oxoflow` | — | oxo-flow ≥ 0.17.0 exports an nf-core-style `versions.yml` derived statically from the workflow declarations: one entry per rule with the pinned container tag or conda env file + its sha256, plus a `references:` section fed by the workflow's `[[reference_db]]` blocks (SBDI-GTDB R11-RS232-1 here). Deviation: it is a standalone CI-diff artifact, not a per-process runtime capture — upstream records each tool's runtime version at execution time and mixes the collected file into MultiQC, while the export reflects the pinned versions in the definition (resolved runtime package versions depend on the execution environment). Per-rule `versions.yml` emission inside every command is deliberately not replicated (it would change every rule's command while the default plan stays byte-identical). |
 | MERGE_STATS_STD | `merge_stats` | r-base 4.2 (envs/dada2.yaml pin; upstream declares the Wave image bioconductor-dada2_r-base_r-digest_tbb:38acac09bac46f36 — a lock digest tag carrying no human-readable tool version) | identical merge by `sample` |
 | DB download (launcher) | `download_taxonomy_db` | curl | upstream downloads the reference DB in the Nextflow launcher (`file(url)`); the port makes it an explicit system-backend rule |
-| FORMAT_TAXONOMY | `format_taxonomy` | nf-core/ubuntu 20.04 | `bin/taxref_reformat_sbdi-gtdb.sh` from the 2.18.0 baseline (upstream reworked that script in 3.x: the 2.18.0-side `file -L` gzip sniff was replaced by a content-based `gunzip -c … | head -n 1` probe and a domain-repeat de-duplication `sed` handling incl. the `Reversed:_` prefix was added — the port keeps the live-tested 2.18.0 form, none of the 3.x rework, and its `scripts/` copy self-labels accordingly); runs in a scratch dir (the script globs `*`). Upstream 2.18.0 declared the legacy `biocontainers:v1.2.0_cv1` container; 3.0.0 (#1086, fixes the hanging legacy singularity pull) moved FORMAT_TAXONOMY* and RENAME_RAW_DATA_FILES to the Seqera lock images `community.wave.seqera.io/library/bash_coreutils_findutils_gawk_pruned:63fbf75c749fd019` / `bash_coreutils:25e9437236fbb54f`; the port keeps its live-tested `quay.io/nf-core/ubuntu:20.04` pins (documented deviation — adopting an un-tested image swap needs a fresh live test) |
+| FORMAT_TAXONOMY | `format_taxonomy` | nf-core/ubuntu 20.04 (envs/ubuntu2004.yaml) | `bin/taxref_reformat_sbdi-gtdb.sh` from the 2.18.0 baseline (upstream reworked that script in 3.x: the 2.18.0-side `file -L` gzip sniff was replaced by a content-based `gunzip -c … | head -n 1` probe and a domain-repeat de-duplication `sed` handling incl. the `Reversed:_` prefix was added — the port keeps the live-tested 2.18.0 form, none of the 3.x rework, and its `scripts/` copy self-labels accordingly); runs in a scratch dir (the script globs `*`). Upstream 2.18.0 declared the legacy `biocontainers:v1.2.0_cv1` container; 3.0.0 (#1086, fixes the hanging legacy singularity pull) moved FORMAT_TAXONOMY* and RENAME_RAW_DATA_FILES to the Seqera lock images `community.wave.seqera.io/library/bash_coreutils_findutils_gawk_pruned:63fbf75c749fd019` / `bash_coreutils:25e9437236fbb54f`; the port reproduces its live-tested `quay.io/nf-core/ubuntu:20.04` tool set in `envs/ubuntu2004.yaml` (documented deviation — adopting an un-tested image swap needs a fresh live test) |
 | DADA2_TAXONOMY + DADA2_ADDSPECIES + collectFile | `dada2_taxonomy` | dada2 1.26.0 | **merged**: upstream splits `ASV_seqs.fasta` into 10000-sequence chunks (`splitFasta by: 10000`) and runs assignTaxonomy + addSpecies per chunk, then concatenates chunk tables with header + sorted rows (`collectFile keepHeader, skip 1, sort`). The port replicates chunking with `awk` + per-chunk `Rscript` calls + `head`/`tail -n +2 | sort` concatenation — same chunk files, same args, same outputs. addSpecies resource hint (1 cpu/50G) becomes rule-level 10 cpus/20G, 24h limit |
 | QIIME2_INASV | `qiime2_inasv` | qiime2 2026.4 | identical: biom convert + `tools import` `BIOMV210Format` |
 | QIIME2_INSEQ | `qiime2_inseq` | qiime2 2026.4 | identical `FeatureData[Sequence]` import |

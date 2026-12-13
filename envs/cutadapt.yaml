@@ -1,0 +1,12 @@
+# CUTADAPT_BASIC env (upstream module image
+# quay.io/biocontainers/cutadapt:5.2--py311haab0aaa_0): cutadapt 5.2 on the
+# image's Python 3.11.
+# Channel NAMES only (no mirror URLs): CN users point their conda config
+# at a domestic mirror, international users use the defaults.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - cutadapt=5.2
+  - python=3.11

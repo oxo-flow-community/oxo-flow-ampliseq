@@ -1,0 +1,11 @@
+# FASTQC env (upstream module image
+# quay.io/biocontainers/fastqc:0.12.1--hdfd78af_0). bioconda ships the same
+# 0.12.1 version/build; fastqc itself pulls the JDK and perl it needs.
+# Channel NAMES only (no mirror URLs): CN users point their conda config
+# at a domestic mirror, international users use the defaults.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - fastqc=0.12.1
