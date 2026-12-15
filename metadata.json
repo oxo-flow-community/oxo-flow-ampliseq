@@ -2,7 +2,7 @@
   "name": "oxo-flow-ampliseq",
   "title": "Amplicon sequencing (16S/ITS): DADA2 denoising, taxonomy assignment, QIIME2 diversity/ANCOM, PICRUSt, SBDI export, phyloseq/TSE objects and QC",
   "origin": "port",
-  "rating": "live-verified",
+  "rating": "verified",
   "engine": "nextflow",
   "source": {
     "repo": "nf-core/ampliseq",
@@ -12,7 +12,7 @@
     "license": "MIT"
   },
   "created": "2026-08-15",
-  "updated": "2026-11-18",
+  "updated": "2026-12-16",
   "domain": "amplicon",
   "tags": [
     "amplicon",

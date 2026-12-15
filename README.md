@@ -106,11 +106,13 @@ default `test/fixtures/raw` — point it at your real data directory, e.g.
 `raw_dir = "raw"`). `metadata_file`
 points at the sample metadata TSV for the barplot (default
 `test/fixtures/metadata.tsv`). All `skip_*` flags map 1:1 to the upstream
-`params.skip_*` — all default to `false`, i.e. the full default path runs;
+`params.skip_*` — all default to `false`, so the DADA2 default path
+(including taxonomy when the reference download is available) runs;
 `skip_fastqc` requires `skip_multiqc` too, and `skip_taxonomy` /
 `skip_dada_taxonomy` additionally gate the QIIME2 taxonomy import and barplot.
-**`run_qiime2`** (default `false`) gates all QIIME2 rules: they run in
-the `quay.io/qiime2/amplicon` container (~20GB unpacked, ~25GB free disk
+**`run_qiime2`** (default `false`) gates all QIIME2 rules — they are not part
+of the port's default execution path: they run in the
+`quay.io/qiime2/amplicon` container (~20GB unpacked, ~25GB free disk
 needed for the pull; no conda qiime2 exists on common mirrors). Upstream
 runs qiime2 always — set `run_qiime2 = true` (with the disk) to enable.
 
@@ -193,6 +195,36 @@ upstream's `params` defaults):
   feed the same downstream consumers (barplot, summary report) as the
   DADA2 taxonomy.
 
+## Live-test scope and offline profile
+
+The fleet live-test bench (status on the catalog's `/status/` page) runs on a
+compute host with no outbound egress. Its profile for this workflow launches
+with
+
+```bash
+--arg skip_taxonomy=true --arg skip_dada_taxonomy=true
+```
+
+so the live run exercises the default path up to and including DADA2
+denoising, the ASV table, the read-tracking summary and MultiQC, with the
+taxonomy and QIIME2 layers gated off. In particular, live evidence does
+**not** exercise:
+
+- `download_taxonomy_db` (figshare reference download; requires network)
+- `format_taxonomy` (reference database reformatting)
+- `dada2_taxonomy` and `dada2_taxonomy_its` (assignTaxonomy + addSpecies,
+  including the chunked-taxonomy success and failure paths)
+- all QIIME2 rules (`qiime2_inasv`, `qiime2_intax`, `qiime2_barplot`, …;
+  additionally gated by `run_qiime2 = false` by default)
+
+The shipped config defaults remain the default path
+(`skip_taxonomy = false`, `skip_dada_taxonomy = false`): a normal run with
+network access to `dada_ref_taxonomy_urls` executes the taxonomy rules and
+needs `curl` and `gzip` on the host. A passing bench verdict must not be read
+as evidence that the DADA2 taxonomy or download paths were executed. The
+offline tests in `test/offline_test.sh` cover chunk-failure handling and
+download 416/complete-file behavior with local stubs only (no network).
+
 ## Source
 
 Ported from **[nf-core/ampliseq](https://github.com/nf-core/ampliseq)**,
@@ -207,7 +239,7 @@ in `NOTICE.md`.
 
 | Upstream process/rule | oxo-flow rule | Tool (version) | Notes |
 |---|---|---|---|
-| RENAME_RAW_DATA_FILES | `rename_raw_data_files` | nf-core/ubuntu 20.04 (envs/ubuntu2004.yaml) | identical command (soft links). Upstream 3.0.0 (#1092) moved the process to the Seqera lock image `community.wave.seqera.io/library/bash_coreutils:25e9437236fbb54f`; the port reproduces the live-tested `quay.io/nf-core/ubuntu:20.04` tool set in `envs/ubuntu2004.yaml` (documented deviation, see below) |
+| RENAME_RAW_DATA_FILES | `rename_raw_data_files` | nf-core/ubuntu 20.04 (envs/ubuntu2004.yaml) | identical command (soft links). Upstream 3.0.0 (#1092) moved the process to the Seqera lock image `community.wave.seqera.io/library/bash_coreutils:25e9437236fbb54f`; the port reproduces the baseline-tested `quay.io/nf-core/ubuntu:20.04` tool set in `envs/ubuntu2004.yaml` (documented deviation, see below) |
 | FASTQC | `fastqc` | fastqc 0.12.1 (envs/fastqc.yaml) | identical command; upstream publishes only `*.html` — the port also declares the `*.zip` files because MultiQC consumes them |
 | CUTADAPT_BASIC | `cutadapt` | cutadapt 5.2 (envs/cutadapt.yaml) | identical `ext.args` (`-O 3 -e 0.1 -g/-G --discard-untrimmed`) |
 | CUTADAPT_SUMMARY | `cutadapt_summary` | python 3.8.3 (envs/cutadapt-summary.yaml) | `bin/cutadapt_summary.py` (`paired_end` mode) — the 2.18.0 and 3.1.0 bin scripts are byte-identical; the port additionally applies `os.path.basename()` to the sample-key split so workdir-prefixed paths (`work/cutadapt/S1.basic_1.fastq.gz`) normalize to the same `S1` keys `merge_stats` uses (same key-normalization rationale as the `dada2_filtntrim` `ID` column deviation) |
@@ -248,9 +280,9 @@ in `NOTICE.md`.
 | — (upstream 3.0.0/3.1.0 additions, not ported — see "Declined 3.x deltas" below) | — | — | Savont ONT/PacBio ASV calling (`--asv_calling`, `SAVONT_ASV`/`SAVONT_EXPORT`, CHOPPER/PORECHOP_ABI #1026), the `--sequencing_type`/`--input` samplesheet rework (#1027/#1032), expected-data comparison (`--expected_*`, COMPARE_* #1021), multi-database DADA2 taxonomy + `--consolidate_taxonomies` (#1056/#1062/#1133), summary tables `ampliseq.counts.tsv.gz`/parquet/`ampliseq.taxonomy.*.tsv.gz` (#1052/#1063, DUCKDB_TABLE2PARQUET), per-rank `<rank>_confidence` taxonomy columns (#1042), top-rank Domain semantics (#1084), MIDORI2/GloSED database catalogue additions (#1078/#1132) — all documented un-adopted with rationale below |
 | softwareVersionsToYAML + `versions.yml` collection (`pipeline_info/nf_core_ampliseq_software_mqc_versions.yml`, mixed into MultiQC inputs) | engine-native export: `oxo-flow report --versions-yml <file> main.oxoflow` | — | oxo-flow ≥ 0.17.0 exports an nf-core-style `versions.yml` derived statically from the workflow declarations: one entry per rule with the pinned container tag or conda env file + its sha256, plus a `references:` section fed by the workflow's `[[reference_db]]` blocks (SBDI-GTDB R11-RS232-1 here). Deviation: it is a standalone CI-diff artifact, not a per-process runtime capture — upstream records each tool's runtime version at execution time and mixes the collected file into MultiQC, while the export reflects the pinned versions in the definition (resolved runtime package versions depend on the execution environment). Per-rule `versions.yml` emission inside every command is deliberately not replicated (it would change every rule's command while the default plan stays byte-identical). |
 | MERGE_STATS_STD | `merge_stats` | r-base 4.2 (envs/dada2.yaml pin; upstream declares the Wave image bioconductor-dada2_r-base_r-digest_tbb:38acac09bac46f36 — a lock digest tag carrying no human-readable tool version) | identical merge by `sample` |
-| DB download (launcher) | `download_taxonomy_db` | curl | upstream downloads the reference DB in the Nextflow launcher (`file(url)`); the port makes it an explicit system-backend rule |
-| FORMAT_TAXONOMY | `format_taxonomy` | nf-core/ubuntu 20.04 (envs/ubuntu2004.yaml) | `bin/taxref_reformat_sbdi-gtdb.sh` from the 2.18.0 baseline (upstream reworked that script in 3.x: the 2.18.0-side `file -L` gzip sniff was replaced by a content-based `gunzip -c … | head -n 1` probe and a domain-repeat de-duplication `sed` handling incl. the `Reversed:_` prefix was added — the port keeps the live-tested 2.18.0 form, none of the 3.x rework, and its `scripts/` copy self-labels accordingly); runs in a scratch dir (the script globs `*`). Upstream 2.18.0 declared the legacy `biocontainers:v1.2.0_cv1` container; 3.0.0 (#1086, fixes the hanging legacy singularity pull) moved FORMAT_TAXONOMY* and RENAME_RAW_DATA_FILES to the Seqera lock images `community.wave.seqera.io/library/bash_coreutils_findutils_gawk_pruned:63fbf75c749fd019` / `bash_coreutils:25e9437236fbb54f`; the port reproduces its live-tested `quay.io/nf-core/ubuntu:20.04` tool set in `envs/ubuntu2004.yaml` (documented deviation — adopting an un-tested image swap needs a fresh live test) |
-| DADA2_TAXONOMY + DADA2_ADDSPECIES + collectFile | `dada2_taxonomy` | dada2 1.26.0 | **merged**: upstream splits `ASV_seqs.fasta` into 10000-sequence chunks (`splitFasta by: 10000`) and runs assignTaxonomy + addSpecies per chunk, then concatenates chunk tables with header + sorted rows (`collectFile keepHeader, skip 1, sort`). The port replicates chunking with `awk` + per-chunk `Rscript` calls + `head`/`tail -n +2 | sort` concatenation — same chunk files, same args, same outputs. addSpecies resource hint (1 cpu/50G) becomes rule-level 10 cpus/20G, 24h limit |
+| DB download (launcher) | `download_taxonomy_db` | curl | upstream downloads the reference DB in the Nextflow launcher (`file(url)`); the port makes it an explicit system-backend rule using `scripts/download_verified_gz.sh`: existing gzip-valid outputs are skipped without network, partial `.part` downloads resume, range rejection (curl rc 22/33/36, e.g. HTTP 416) or a curl-8.x rc-0 416/corrupt part restarts once from byte 0, and outputs publish only after `gzip -t` passes |
+| FORMAT_TAXONOMY | `format_taxonomy` | nf-core/ubuntu 20.04 (envs/ubuntu2004.yaml) | `bin/taxref_reformat_sbdi-gtdb.sh` from the 2.18.0 baseline (upstream reworked that script in 3.x: the 2.18.0-side `file -L` gzip sniff was replaced by a content-based `gunzip -c … | head -n 1` probe and a domain-repeat de-duplication `sed` handling incl. the `Reversed:_` prefix was added — the port keeps the baseline 2.18.0 form, none of the 3.x rework, and its `scripts/` copy self-labels accordingly); runs in a scratch dir (the script globs `*`). Upstream 2.18.0 declared the legacy `biocontainers:v1.2.0_cv1` container; 3.0.0 (#1086, fixes the hanging legacy singularity pull) moved FORMAT_TAXONOMY* and RENAME_RAW_DATA_FILES to the Seqera lock images `community.wave.seqera.io/library/bash_coreutils_findutils_gawk_pruned:63fbf75c749fd019` / `bash_coreutils:25e9437236fbb54f`; the port reproduces its baseline-tested `quay.io/nf-core/ubuntu:20.04` tool set in `envs/ubuntu2004.yaml` (documented deviation — adopting an un-tested image swap needs a fresh live test) |
+| DADA2_TAXONOMY + DADA2_ADDSPECIES + collectFile | `dada2_taxonomy` | dada2 1.26.0 | **merged**: upstream splits `ASV_seqs.fasta` into 10000-sequence chunks (`splitFasta by: 10000`) and runs assignTaxonomy + addSpecies per chunk, then concatenates chunk tables with header + sorted rows (`collectFile keepHeader, skip 1, sort`). The port replicates chunking with `awk` + per-chunk `Rscript` calls + `head`/`tail -n +2 | sort` concatenation — same chunk files, same args, same outputs — via `scripts/run_chunked_taxonomy.sh` under `set -euo pipefail`: stale chunks/outputs are cleared first, any chunk Rscript failure fails the rule, every expected chunk table's existence/header/row count is verified, and tables are published only after validation. addSpecies resource hint (1 cpu/50G) becomes rule-level 10 cpus/20G, 24h limit |
 | QIIME2_INASV | `qiime2_inasv` | qiime2 2026.4 | identical: biom convert + `tools import` `BIOMV210Format` |
 | QIIME2_INSEQ | `qiime2_inseq` | qiime2 2026.4 | identical `FeatureData[Sequence]` import |
 | QIIME2_INTAX | `qiime2_intax` | qiime2 2026.4 | `bin/parse_dada2_taxonomy.r` from the 2.18.0 baseline (porting change: output path is argv[2]; the 3.1.0 version adds the character-typed rank read and the non-rank column filter that ride along with the declined #1082/#1042 fixes — see Declined below) + `HeaderlessTSVTaxonomyFormat` import |
@@ -270,11 +302,41 @@ Other notes:
   a literal `null` adapter into the cutadapt command; the port defaults
   them to empty strings (`-g ""`/`-G ""` = no 5'/3' adapter trimming), the
   behavior the upstream docs describe.
-- All skip flags map 1:1 to `params.skip_*` (default false = full path).
+- All skip flags map 1:1 to `params.skip_*` (default false, so the DADA2
+  default path including taxonomy runs; QIIME2 remains gated by
+  `run_qiime2 = false`).
   `skip_fastqc` requires `skip_multiqc` too — the MultiQC rule consumes the
   FastQC zips. `skip_taxonomy`/`skip_dada_taxonomy` additionally gate the
   QIIME2 taxonomy import and barplot, mirroring upstream's empty-taxonomy
   channel handling.
+- **Fixed reference label / output names**: the port implements only the
+  SBDI-GTDB R11-RS232-1 reference. `dada_ref_taxonomy`,
+  `dada_ref_taxonomy_urls` and the title/citation/dbversion keys exist in
+  `[config]`, but the published output names are fixed to the literal label
+  `sbdi-gtdb_R11-RS232-1` (`results/dada2/ASV_tax.sbdi-gtdb_R11-RS232-1.tsv`,
+  `ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv`,
+  `results/dada2/ref_taxonomy.sbdi-gtdb_R11-RS232-1.txt`), the
+  `ref_taxonomy.*.txt` metadata text and the downstream rule inputs are
+  hardcoded too (not derived from `dada_ref_taxonomy`). Switching to another
+  database also requires renaming those outputs/consumers and replacing
+  `scripts/taxref_reformat_sbdi-gtdb.sh`; changing the config keys alone is
+  not supported.
+- Chunked DADA2 taxonomy (`dada2_taxonomy`, `dada2_taxonomy_its`) runs
+  through `scripts/run_chunked_taxonomy.sh` under `set -euo pipefail`: stale
+  chunk files and previous outputs are cleared at start, any per-chunk
+  `Rscript` failure fails the rule, and the concatenated tables are
+  published only after every expected chunk's table exists with the expected
+  row count and header. The ITS branch additionally validates the mapped
+  table row count and ASV_ID set before moving outputs into `results/dada2/`.
+- `download_taxonomy_db` runs through `scripts/download_verified_gz.sh`
+  under `set -euo pipefail`: a gzip-valid existing output is skipped without
+  contacting the network (so `--rerun` does not hit HTTP 416), partial
+  downloads resume from `$output.part`, a range rejection (curl rc
+  22/33/36) or a curl-8.x rc-0 416/integrity failure discards the partial
+  and restarts once from byte 0, and the output is only published after
+  `gzip -t` passes. A `$output.source_url` sidecar records the source URL so
+  a changed URL re-downloads; to force a re-download manually, remove the
+  output and its sidecar.
 - `metadata_file` is a config key (default `test/fixtures/metadata.tsv`);
   upstream takes it from the samplesheet.
 - The workflow declares an `[[reference_db]]` block for the SBDI-GTDB
@@ -284,7 +346,9 @@ Other notes:
   `workflow_manifest`/summary report instead.
 - Deviations: the QIIME2 rules pin the container at
   `quay.io/qiime2/amplicon:2026.1` (upstream modules use `2026.4` — the
-  version the port was built and live-tested against); `skip_qiime_downstream`
+  version the port was built against; QIIME2 rules are not exercised by the
+  offline bench profile, which also gates them off by `run_qiime2 = false`);
+  `skip_qiime_downstream`
   scopes to the newly ported downstream rules (diversity, exports, ANCOM,
   classifier) and does not turn off the taxonomy import/barplot;
   data-dependent outputs (metadata categories, `tax_agglom_min`/`max`,
@@ -396,7 +460,10 @@ bash test/run.sh
 ```
 
 Runs `validate` + `lint` + `dry-run` (with `--samples first:1`) against
-`main.oxoflow`; it must exit 0.
+`main.oxoflow`, plus the offline stub tests in `test/offline_test.sh`
+(chunked-taxonomy failure/success, download 416/complete-file logic, and
+header/docs assertions; no network or engine needed for the offline script
+itself); it must exit 0.
 
 ## License
 

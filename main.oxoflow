@@ -5,11 +5,15 @@
 #   upstream: https://github.com/nf-core/ampliseq (tag 3.1.0,
 #   sha b9bd579c0480ee23ecf24655f51c0c67777cd6b3, MIT license)
 #
-# Ported default-parameters main path:
+# Ported default-parameters main path (as executed with the shipped
+# config defaults):
 #   RENAME_RAW_DATA_FILES -> FASTQC -> CUTADAPT -> DADA2 (quality,
 #   trunclen, filterAndTrim, learnErrors, denoise, chimera, stats,
 #   merge) -> DADA2 taxonomy (assignTaxonomy + addSpecies) ->
-#   QIIME2 import + taxa barplot -> MultiQC
+#   MultiQC
+# QIIME2 import + taxa barplot are ported but gated behind
+# run_qiime2 = true (default false) and are NOT part of the port's
+# default execution path; see README "Usage" and "Live-test scope".
 #
 # Every rule runs in the workflow workdir; all file paths are
 # explicit. Files consumed only between rules live under
@@ -19,7 +23,7 @@
 [workflow]
 name = "oxo-flow-ampliseq"
 version = "0.1.0"
-description = "Amplicon sequencing (16S/ITS) analysis with DADA2 and QIIME2 barplots — oxo-flow port of nf-core/ampliseq 3.1.0 (default path: FastQC -> cutadapt -> DADA2 denoise -> DADA2 taxonomy -> QIIME2 barplot -> MultiQC)"
+description = "Amplicon sequencing (16S/ITS) analysis with DADA2 and QIIME2 barplots — oxo-flow port of nf-core/ampliseq 3.1.0 (default path: FastQC -> cutadapt -> DADA2 denoise -> DADA2 taxonomy -> MultiQC; QIIME2 import + barplot are gated behind run_qiime2 = true, default false)"
 author = "oxo-flow-community"
 sample_groups_file = "test/fixtures/groups.tsv"
 
@@ -43,6 +47,14 @@ seed = 100
 sample_inference = "pooled"   # "independent" | "pooled" | "pseudo"; upstream default flipped independent->pooled in 3.0.0 (#1027)
 mergepairs_strategy = "merge"      # "merge" | "consensus" | "concatenate"
 # --- DADA2 taxonomy assignment ---
+# NOTE: the port implements the SBDI-GTDB R11-RS232-1 reference only. The
+# output names under results/dada2/ (ASV_tax.sbdi-gtdb_R11-RS232-1.tsv,
+# ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv, ref_taxonomy.sbdi-gtdb_R11-RS232-1.txt),
+# the ref_taxonomy metadata text and the downstream input paths are fixed
+# to that label and are not derived from these config keys; changing
+# dada_ref_taxonomy/URLs to another database also requires renaming the
+# outputs/consumers and replacing scripts/taxref_reformat_sbdi-gtdb.sh.
+# See README "Other notes".
 dada_min_boot = 50
 dada_taxonomy_rc = false
 dada_addspecies_allowmultiple = false
@@ -60,7 +72,9 @@ metadata_file = "test/fixtures/metadata.tsv"
 # cloning; the default ships the test fixtures so a fresh checkout
 # dry-runs cleanly. Files are read as <raw_dir>/<sample>_R1/_R2.fastq.gz.
 raw_dir = "test/fixtures/raw"
-# --- skip flags (upstream params.skip_*, all default false -> full default path) ---
+# --- skip flags (upstream params.skip_*; all default false, so the DADA2
+#     default path including taxonomy runs; QIIME2 rules are additionally
+#     gated by run_qiime2 below, default false) ---
 skip_fastqc = false
 skip_multiqc = false
 skip_qiime = false
@@ -847,23 +861,20 @@ output = [
     "intermediates/dada2/db/64711218.fna.gz",
 ]
 shell = '''
+set -euo pipefail
 mkdir -p intermediates/dada2/db
-# Resumable retry loop (pattern from rnaseq-star-deseq2 get_genome): a
-# bare `curl -fsSL` loses all progress on any transient timeout and the
-# SBDI-GTDB archives are ~25-30MB each. `-C -` resumes partial files
-# across retries so long downloads converge.
+# Resumable retry download through scripts/download_verified_gz.sh:
+# - an existing gzip-valid output is skipped (no network request; avoids
+#   HTTP 416 on forced --rerun),
+# - partial downloads resume via curl -C - with one clean restart if the
+#   server/curl rejects the range (416/rc 22/33/36) or leaves a corrupt part,
+# - outputs are published only after `gzip -t` validates the archive.
 url1=$(echo {config.dada_ref_taxonomy_urls} | cut -d, -f1)
 url2=$(echo {config.dada_ref_taxonomy_urls} | cut -d, -f2)
-for i in $(seq 1 20); do
-    curl -fsSL -C - --connect-timeout 30 -o {output[0]} "$url1" && break
-    echo "retry $i: assignTaxonomy DB download failed, resuming" >&2; sleep 5
-done
-[ -s {output[0]} ] || { echo "ERROR: taxonomy genus DB download failed after retries"; exit 1; }
-for i in $(seq 1 20); do
-    curl -fsSL -C - --connect-timeout 30 -o {output[1]} "$url2" && break
-    echo "retry $i: addSpecies DB download failed, resuming" >&2; sleep 5
-done
-[ -s {output[1]} ] || { echo "ERROR: taxonomy species DB download failed after retries"; exit 1; }
+[ -n "$url1" ] || { echo "ERROR: dada_ref_taxonomy_urls has no first URL"; exit 1; }
+[ -n "$url2" ] || { echo "ERROR: dada_ref_taxonomy_urls has no second URL"; exit 1; }
+bash scripts/download_verified_gz.sh "$url1" {output[0]}
+bash scripts/download_verified_gz.sh "$url2" {output[1]}
 '''
 tags = ["reference"]
 
@@ -917,7 +928,10 @@ memory = "1G"
 #      header + sorted rows. The port merges the two processes into
 #      one rule with an awk split and per-chunk Rscript calls —
 #      same chunks (ASV_seqs_<n>.fasta), same outputs, same
-#      concatenation semantics. See README fidelity table.
+#      concatenation semantics; scripts/run_chunked_taxonomy.sh runs
+#      under set -euo pipefail, removes stale chunks/outputs first,
+#      checks every chunk's Rscript status + row counts, and publishes
+#      only after all chunks validate. See README fidelity table.
 # ------------------------------------------------------------------
 [[rules]]
 name = "dada2_taxonomy"
@@ -935,20 +949,10 @@ output = [
     "results/dada2/args/addSpecies.args.txt",
 ]
 shell = '''
-mkdir -p work/dada2_taxonomy
-awk 'BEGIN{n=0;c=0} /^>/{n++; if (n % {config.dada_assign_chunksize} == 1) {c++; if (file) close(file); file=sprintf("work/dada2_taxonomy/ASV_seqs_%d.fasta", c)}} {print > file}' {input[0]}
-for chunk in work/dada2_taxonomy/ASV_seqs_*.fasta; do
-    Rscript scripts/dada2_assign_taxonomy.R "$chunk" {input[1]} ".ASV_tax.sbdi-gtdb_R11-RS232-1" "{config.dada_assign_taxlevels}" {config.seed} {threads} {config.dada_min_boot} {config.dada_taxonomy_rc} work/dada2_taxonomy
-    Rscript scripts/dada2_add_species.R "${chunk%.fasta}.ASV_tax.sbdi-gtdb_R11-RS232-1.rds" {input[2]} "{config.dada_assign_taxlevels}" {config.seed} {config.dada_addspecies_allowmultiple} {config.dada_taxonomy_rc} work/dada2_taxonomy
-done
-# Fail loudly if any chunk failed to emit its per-chunk species table
-# (add_species.R exits non-zero only when invoked with a resolvable path;
-# aggregation below would otherwise silently produce an empty table).
-compgen -G "work/dada2_taxonomy/ASV_seqs_*.species.tsv" > /dev/null || { echo "ERROR: no work/dada2_taxonomy/ASV_seqs_*.species.tsv produced — addSpecies step failed"; exit 1; }
-head -1 work/dada2_taxonomy/ASV_seqs_1.ASV_tax.sbdi-gtdb_R11-RS232-1.tsv > {output[0]}
-for f in work/dada2_taxonomy/ASV_seqs_*.ASV_tax.sbdi-gtdb_R11-RS232-1.tsv; do tail -n +2 "$f"; done | sort >> {output[0]}
-head -1 work/dada2_taxonomy/ASV_seqs_1.ASV_tax.sbdi-gtdb_R11-RS232-1.species.tsv > {output[1]}
-for f in work/dada2_taxonomy/ASV_seqs_*.species.tsv; do tail -n +2 "$f"; done | sort >> {output[1]}
+set -euo pipefail
+rm -f {output[0]} {output[1]} {output[2]} {output[3]}
+bash scripts/run_chunked_taxonomy.sh {input[0]} ASV_seqs work/dada2_taxonomy .ASV_tax.sbdi-gtdb_R11-RS232-1 {input[1]} {input[2]} "{config.dada_assign_taxlevels}" {config.seed} {threads} {config.dada_min_boot} {config.dada_taxonomy_rc} {config.dada_addspecies_allowmultiple} {config.dada_assign_chunksize} {output[0]} {output[1]}
+mkdir -p results/dada2/args
 printf 'assignTaxonomy\\tminBoot = {config.dada_min_boot},tryRC = {config.dada_taxonomy_rc}\\ntaxlevels\\tc("{config.dada_assign_taxlevels}")\\nseed\\t{config.seed}\\n' > {output[2]}
 printf 'addSpecies\\tn = 1e5,tryRC = {config.dada_taxonomy_rc}\\ntaxlevels\\tc("{config.dada_assign_taxlevels}")\\nseed\\t{config.seed}\\n' > {output[3]}
 '''
@@ -966,10 +970,11 @@ time_limit = "24h"
 # R25  DADA2_TAXONOMY_WF + DADA2_ADDSPECIES + FORMAT_TAXRESULTS
 #      (ITS branch: cut_its != "none"). assignTaxonomy + addSpecies run
 #      on the ITS-cut, length-filtered ASVs (chunked like the default
-#      path); the resulting tables are mapped back onto the full-length
-#      ASV sequences (upstream FORMAT_TAXRESULTS:
-#      add_full_sequence_to_taxfile.py) and published under the same
-#      results/dada2/ASV_tax*.tsv names as the default path.
+#      path, via the same strict scripts/run_chunked_taxonomy.sh); the
+#      resulting tables are mapped back onto the full-length ASV
+#      sequences (upstream FORMAT_TAXRESULTS:
+#      add_full_sequence_to_taxfile.py), validated, and published under
+#      the same results/dada2/ASV_tax*.tsv names as the default path.
 # ------------------------------------------------------------------
 [[rules]]
 name = "dada2_taxonomy_its"
@@ -988,23 +993,31 @@ output = [
     "results/dada2/args/addSpecies.args.txt",
 ]
 shell = '''
-mkdir -p work/dada2_taxonomy_its
-awk 'BEGIN{n=0;c=0} /^>/{n++; if (n % {config.dada_assign_chunksize} == 1) {c++; if (file) close(file); file=sprintf("work/dada2_taxonomy_its/ASV_ITS_seqs_%d.fasta", c)}} {print > file}' {input[0]}
-for chunk in work/dada2_taxonomy_its/ASV_ITS_seqs_*.fasta; do
-    Rscript scripts/dada2_assign_taxonomy.R "$chunk" {input[2]} ".ASV_ITS_tax.sbdi-gtdb_R11-RS232-1" "{config.dada_assign_taxlevels}" {config.seed} {threads} {config.dada_min_boot} {config.dada_taxonomy_rc} work/dada2_taxonomy_its
-    Rscript scripts/dada2_add_species.R "${chunk%.fasta}.ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.rds" {input[3]} "{config.dada_assign_taxlevels}" {config.seed} {config.dada_addspecies_allowmultiple} {config.dada_taxonomy_rc} work/dada2_taxonomy_its
+set -euo pipefail
+rm -f {output[0]} {output[1]} {output[2]} {output[3]}
+bash scripts/run_chunked_taxonomy.sh {input[0]} ASV_ITS_seqs work/dada2_taxonomy_its .ASV_ITS_tax.sbdi-gtdb_R11-RS232-1 {input[2]} {input[3]} "{config.dada_assign_taxlevels}" {config.seed} {threads} {config.dada_min_boot} {config.dada_taxonomy_rc} {config.dada_addspecies_allowmultiple} {config.dada_assign_chunksize} work/dada2_taxonomy_its/ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.tsv work/dada2_taxonomy_its/ASV_ITS_tax_species.sbdi-gtdb_R11-RS232-1.tsv
+mkdir -p results/dada2 results/dada2/args
+# Map the ITS-cut taxonomy back onto the full-length ASVs into scratch
+# files, validate them, then publish all declared outputs via mv.
+python3 scripts/add_full_sequence_to_taxfile.py work/dada2_taxonomy_its/ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.tsv {input[1]} work/dada2_taxonomy_its/publish_ASV_tax.tsv
+python3 scripts/add_full_sequence_to_taxfile.py work/dada2_taxonomy_its/ASV_ITS_tax_species.sbdi-gtdb_R11-RS232-1.tsv {input[1]} work/dada2_taxonomy_its/publish_ASV_tax_species.tsv
+n_full=$(awk '/^>/{n++} END{print n+0}' {input[1]})
+[ "$n_full" -gt 0 ] || { echo "ERROR: {input[1]} has no sequences" >&2; exit 1; }
+for f in work/dada2_taxonomy_its/publish_ASV_tax.tsv work/dada2_taxonomy_its/publish_ASV_tax_species.tsv; do
+    [ -s "$f" ] || { echo "ERROR: mapped ITS taxonomy output missing/empty: $f" >&2; exit 1; }
+    rows=$(( $(awk 'END{print NR+0}' "$f") - 1 ))
+    [ "$rows" -eq "$n_full" ] || { echo "ERROR: $f has $rows data rows, expected $n_full (full ASV count)" >&2; exit 1; }
 done
-# Fail loudly if any chunk failed to emit its per-chunk species table
-compgen -G "work/dada2_taxonomy_its/ASV_ITS_seqs_*.species.tsv" > /dev/null || { echo "ERROR: no work/dada2_taxonomy_its/ASV_ITS_seqs_*.species.tsv produced — addSpecies step failed"; exit 1; }
-head -1 work/dada2_taxonomy_its/ASV_ITS_seqs_1.ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.tsv > work/dada2_taxonomy_its/ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.tsv
-for f in work/dada2_taxonomy_its/ASV_ITS_seqs_*.ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.tsv; do tail -n +2 "$f"; done | sort >> work/dada2_taxonomy_its/ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.tsv
-head -1 work/dada2_taxonomy_its/ASV_ITS_seqs_1.ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.species.tsv > work/dada2_taxonomy_its/ASV_ITS_tax_species.sbdi-gtdb_R11-RS232-1.tsv
-for f in work/dada2_taxonomy_its/ASV_ITS_seqs_*.species.tsv; do tail -n +2 "$f"; done | sort >> work/dada2_taxonomy_its/ASV_ITS_tax_species.sbdi-gtdb_R11-RS232-1.tsv
-# Map the ITS-cut taxonomy back onto the full-length ASVs
-python3 scripts/add_full_sequence_to_taxfile.py work/dada2_taxonomy_its/ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.tsv {input[1]} {output[0]}
-python3 scripts/add_full_sequence_to_taxfile.py work/dada2_taxonomy_its/ASV_ITS_tax_species.sbdi-gtdb_R11-RS232-1.tsv {input[1]} {output[1]}
-printf 'assignTaxonomy\tminBoot = {config.dada_min_boot},tryRC = {config.dada_taxonomy_rc}\ntaxlevels\tc("{config.dada_assign_taxlevels}")\nseed\t{config.seed}\n' > {output[2]}
-printf 'addSpecies\tn = 1e5,tryRC = {config.dada_taxonomy_rc}\ntaxlevels\tc("{config.dada_assign_taxlevels}")\nseed\t{config.seed}\n' > {output[3]}
+tail -n +2 work/dada2_taxonomy_its/publish_ASV_tax.tsv | cut -f1 | sort > work/dada2_taxonomy_its/.publish_ids_assign.txt
+tail -n +2 work/dada2_taxonomy_its/publish_ASV_tax_species.tsv | cut -f1 | sort > work/dada2_taxonomy_its/.publish_ids_species.txt
+cmp -s work/dada2_taxonomy_its/.publish_ids_assign.txt work/dada2_taxonomy_its/.publish_ids_species.txt || { echo "ERROR: mapped ITS taxonomy tables have different ASV_ID sets" >&2; exit 1; }
+printf 'assignTaxonomy\tminBoot = {config.dada_min_boot},tryRC = {config.dada_taxonomy_rc}\ntaxlevels\tc("{config.dada_assign_taxlevels}")\nseed\t{config.seed}\n' > work/dada2_taxonomy_its/publish_assign_args.txt
+printf 'addSpecies\tn = 1e5,tryRC = {config.dada_taxonomy_rc}\ntaxlevels\tc("{config.dada_assign_taxlevels}")\nseed\t{config.seed}\n' > work/dada2_taxonomy_its/publish_species_args.txt
+mv -f work/dada2_taxonomy_its/publish_ASV_tax.tsv {output[0]}
+mv -f work/dada2_taxonomy_its/publish_ASV_tax_species.tsv {output[1]}
+mv -f work/dada2_taxonomy_its/publish_assign_args.txt {output[2]}
+mv -f work/dada2_taxonomy_its/publish_species_args.txt {output[3]}
+[ -s {output[0]} ] && [ -s {output[1]} ] && [ -s {output[2]} ] && [ -s {output[3]} ] || { echo "ERROR: published ITS taxonomy outputs missing/empty" >&2; exit 1; }
 '''
 tags = ["dada2", "taxonomy", "its"]
 
@@ -1018,10 +1031,11 @@ time_limit = "24h"
 
 # ------------------------------------------------------------------
 # R26-R31  QIIME2 import + taxa barplot  (process_low, qiime2:2026.4)
-#          Minimal QIIME2 slice needed for the default-path barplot.
-#          run_qiime2 gates all four; skip_taxonomy/skip_dada_taxonomy
-#          additionally gate intax + barplot (upstream: empty
-#          taxonomy channel skips them).
+#          Minimal QIIME2 slice needed for the upstream default-path
+#          barplot; in this port run_qiime2 gates all four (default
+#          false, so QIIME2 is off the port's default execution path).
+#          skip_taxonomy/skip_dada_taxonomy additionally gate intax +
+#          barplot (upstream: empty taxonomy channel skips them).
 # ------------------------------------------------------------------
 [[rules]]
 name = "qiime2_inasv"
@@ -1962,11 +1976,15 @@ when = "config.run_qiime2 && !config.skip_taxonomy && config.qiime_ref_taxonomy 
 input = []
 output = ["intermediates/qiime2/classifier.qza"]
 shell = '''
+set -euo pipefail
 export XDG_CONFIG_HOME="work/qiime2_preptax/xdgconfig"
 export MPLCONFIGDIR="work/qiime2_preptax/mplconfigdir"
 export NUMBA_CACHE_DIR="work/qiime2_preptax/numbacache"
 mkdir -p work/qiime2_preptax intermediates/qiime2
 cd work/qiime2_preptax
+# Overwrite fresh each run: remove stale reference archives so a failed
+# download cannot be masked by files from an earlier run.
+rm -f ref_seqs.qza ref_tax.qza
 curl -fsSL -o ref_seqs.qza $(echo {config.qiime_ref_taxonomy_urls} | cut -d, -f1)
 curl -fsSL -o ref_tax.qza $(echo {config.qiime_ref_taxonomy_urls} | cut -d, -f2)
 sh ../../scripts/taxref_reformat_qiime_silva138.sh

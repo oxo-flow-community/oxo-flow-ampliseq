@@ -107,4 +107,7 @@ rm -f .tmp.oxoflow
 echo "==> branch-flip: SIDLE multi-region OTU picking"
 OXO="$OXO" ./test/sidle_test.sh
 
+echo "==> offline stub tests (no network, no engine)"
+bash test/offline_test.sh
+
 echo "PASS"
