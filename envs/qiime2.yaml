@@ -2,7 +2,10 @@
 # quay.io/qiime2/amplicon:2026.1 image). The official QIIME2 amplicon
 # distribution channel is URL-based; CN users should configure their pixi/
 # conda mirror/proxy for it if needed. The metapackage pins every q2-*
-# plugin in the 2026.1 amplicon release.
+# plugin in the 2026.1 amplicon release; the text utilities below are
+# added explicitly because the compute nodes do not inherit them from the
+# former container (qiime2_preptax needs unzip/cat/cut, ANCOM rules need
+# grep/tr/cat, and coreutils/gzip/tar cover the shared shell helpers).
 channels:
   - https://packages.qiime2.org/qiime2/2026.1/amplicon/released
   - conda-forge
@@ -10,3 +13,8 @@ channels:
   - nodefaults
 dependencies:
   - qiime2-amplicon=2026.01.27.12.22.08
+  - coreutils=9.5
+  - grep=3.11
+  - gzip=1.13
+  - tar=1.35
+  - unzip=6.0

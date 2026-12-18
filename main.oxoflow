@@ -81,11 +81,12 @@ skip_qiime = false
 skip_barplot = false
 skip_taxonomy = false
 skip_dada_taxonomy = false
-# the four qiime2 rules run in the quay.io/qiime2/amplicon container
-# (~20GB unpacked — needs ~25GB free disk for the pull; there is no
-# conda qiime2 on common mirrors). Upstream runs qiime2 always; the
-# port gates it (default false) so a fresh clone completes the DADA2
-# analysis without the container. Set true (with the disk) to enable.
+# the QIIME2 rules run in envs/qiime2.yaml (QIIME2 2026.1 amplicon conda
+# env, built from the official URL channel; a large multi-hundred-package
+# environment that must be built before enabling). Upstream runs qiime2
+# always; the port gates it (default false) so a fresh clone completes the
+# DADA2 analysis without building the QIIME2 env. Set true (after building
+# the env) to enable.
 run_qiime2 = false
 # --- ITS branch (upstream params.illumina_pe_readthrough / cut_its /
 #     its_partial / its_extractor — all default off -> 16S path) ---
@@ -849,7 +850,7 @@ memory = "1G"
 
 # ------------------------------------------------------------------
 # R22  Reference database download (system backend; upstream does this
-#      in the Nextflow launcher via file(url), outside the container)
+#      in the Nextflow launcher via file(url), outside the rules)
 # ------------------------------------------------------------------
 [[rules]]
 name = "download_taxonomy_db"
@@ -883,9 +884,9 @@ threads = 1
 memory = "1G"
 
 # ------------------------------------------------------------------
-# R23  FORMAT_TAXONOMY  (process_single; port pins nf-core/ubuntu:20.04 —
-#      upstream declares biocontainers:v1.2.0_cv1, see README fidelity
-#      table)
+# R23  FORMAT_TAXONOMY  (process_single; port env envs/ubuntu2004.yaml
+#      reproduces quay.io/nf-core/ubuntu:20.04 — upstream declares
+#      biocontainers:v1.2.0_cv1, see README fidelity table)
 #      Reformat downloaded DB files to assignTaxonomy.fna /
 #      addSpecies.fna + ref_taxonomy info file.
 #      Runs in a scratch dir because the reformat script globs "*".
@@ -1287,8 +1288,9 @@ memory = "3G"
 
 # upstream METADATA_ALL + METADATA_PAIRWISE (bin/metadata_all.r and
 # bin/metadata_pairwise.r): non-numeric, non-unique metadata columns,
-# all values occurring >= 2 times (pairwise) / any (all). Runs in the
-# R conda env because the qiime2 container has no Rscript.
+# all values occurring >= 2 times (pairwise) / any (all). Runs in
+# envs/dada2.yaml (R is already needed on the default path), keeping the
+# metadata helpers out of the larger QIIME2 environment.
 [[rules]]
 name = "qiime2_metadata_categories"
 description = "Select metadata categories for QIIME2 diversity and ANCOM"
@@ -2955,9 +2957,10 @@ cp db.ready "$OLDPWD/intermediates/kraken2/db.ready"
 tags = ["kraken2", "taxonomy"]
 
 [rules.environment]
-# Upstream untar env (coreutils/grep/gzip/lbzip2/sed/tar) — wave container
-# built from that env, matching the port's container-pinning convention
-# (quay mulled hash for this env is not verifiable).
+# Upstream UNTAR env (coreutils/grep/gzip/lbzip2/sed/tar) — conda
+# equivalent in envs/biocontainers-base.yaml (coreutils/grep/gzip/tar plus
+# Python 3.9 for the converter helpers; lbzip2/sed are omitted because no
+# port rule calls them).
 conda = "envs/biocontainers-base.yaml"
 
 [rules.resources]
