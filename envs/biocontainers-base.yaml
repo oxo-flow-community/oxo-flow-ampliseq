@@ -1,0 +1,19 @@
+# Minimal base utilities used by the SINTAX/VSEARCH-LCA format helpers and
+# Kraken2 DB staging: POSIX text tools (coreutils, grep, gzip, tar) plus
+# Python 3 for the repo's converter scripts. This mirrors the tool set (not
+# an exact pin-for-pin copy) of the upstream UNTAR env
+# (coreutils 9.5, grep 3.11, gzip 1.13, lbzip2 2.5, sed 4.8, tar 1.34) and
+# the legacy biocontainers:v1.2.0_cv1 / biocontainers/python:3.9 images:
+# tar is the contemporary conda-forge 1.35 build, and lbzip2/sed are omitted
+# because no port rule calls them. Channel NAMES only; Python 3.9 matches the
+# biocontainers/python:3.9 helper image note.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.9
+  - coreutils=9.5
+  - grep=3.11
+  - gzip=1.13
+  - tar=1.35

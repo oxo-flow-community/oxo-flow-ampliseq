@@ -285,4 +285,27 @@ if grep -q '"rating": "live-verified"' metadata.json; then
     fail "metadata still claims live-verified while the offline profile skips taxonomy"
 fi
 
+echo "==> env manifests carry key converted-rule pins"
+for pin in 'python=3.8.8' 'qiime2=2021.4.0' 'q2cli=2021.4.0' 'q2-metadata=2021.4.0' \
+           'r-base=4.0.3' 'xmltodict=0.13.0' 'rescript=2021.4.0' 'sepp=4.3.10' \
+           'vsearch=2.7.0' 'scikit-learn=0.24.1' 'mafft=7.475' 'requests=2.25.1' \
+           'openjdk=11.0.1' 'regex=2021.7.6' 'git=2.30.2' 'pip=21.0.1'; do
+    grep -qF -- "  - $pin" envs/sidle.yaml || fail "sidle env missing pin $pin"
+done
+grep -qF 'q2-sidle.git@35589ef2df684df597369ed722dc31e84208a3b2' envs/sidle.yaml \
+    || fail "sidle env missing pinned q2-sidle commit"
+if grep -qF 'RESCRIPt.git@' envs/sidle.yaml; then
+    fail "sidle env must use the conda rescript package, not a pip RESCRIPt commit"
+fi
+for pin in 'kraken2=2.1.6' 'coreutils=9.5' 'pigz=2.8'; do
+    grep -qF -- "  - $pin" envs/kraken2.yaml || fail "kraken2 env missing pin $pin"
+done
+for pin in 'coreutils=9.5' 'grep=3.11' 'gzip=1.13' 'tar=1.35' 'unzip=6.0'; do
+    grep -qF -- "  - $pin" envs/qiime2.yaml || fail "qiime2 env missing utility pin $pin"
+done
+grep -q '"rescript"' metadata.json || fail "metadata tools missing rescript"
+if grep -qE '20GB unpacked|25GB free disk' README.md metadata.json; then
+    fail "stale unverified QIIME2 disk-size claim remains"
+fi
+
 echo "PASS (offline)"

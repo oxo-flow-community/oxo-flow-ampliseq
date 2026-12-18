@@ -1,0 +1,10 @@
+# Upstream nf-core/ampliseq EPA-ng placement env (conda equivalent of
+# quay.io/biocontainers/epa-ng:0.3.8--h9a82719_1); gzip is used to unpack
+# the alignment/query files. Channel NAMES only.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - epa-ng=0.3.8
+  - gzip=1.13

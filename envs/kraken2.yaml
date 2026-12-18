@@ -1,0 +1,12 @@
+# Upstream nf-core/ampliseq 3.1.0 Kraken2 module env
+# (modules/nf-core/kraken2/kraken2/environment.yml: kraken2 2.1.6 +
+# coreutils 9.5 + pigz 2.8), replacing the kraken2_coreutils_pigz Wave
+# container. Channel NAMES only.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - kraken2=2.1.6
+  - coreutils=9.5
+  - pigz=2.8

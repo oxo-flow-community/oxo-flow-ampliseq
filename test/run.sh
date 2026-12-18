@@ -18,6 +18,11 @@ echo "==> validate"
 echo "==> lint (warnings are acceptable, errors are not)"
 "$OXO" lint main.oxoflow
 
+echo "==> environment guard: no container directives in tracked *.oxoflow"
+PY=${PYTHON:-python3}
+"$PY" test/check_no_container_directives.py
+"$PY" test/test_guard.py
+
 echo "==> dry-run with default config"
 "$OXO" dry-run main.oxoflow --samples first:1 > /tmp/oxo-dryrun-$$.txt 2>&1
 grep -qE "would (run|execute)" /tmp/oxo-dryrun-$$.txt

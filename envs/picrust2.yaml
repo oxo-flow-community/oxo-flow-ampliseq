@@ -1,0 +1,11 @@
+# Upstream nf-core/ampliseq 3.1.0 PICRUSt2 module env
+# (modules/local/picrust/environment.yml pins picrust2=2.6.3; the upstream
+# container is quay.io/biocontainers/picrust2:2.6.3--pyhdfd78af_0). Conda-solved
+# transitive dependencies and the package rebuild may differ from that tagged
+# container build. Channel NAMES only.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - picrust2=2.6.3

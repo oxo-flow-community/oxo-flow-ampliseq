@@ -1,0 +1,9 @@
+# Plain R runtime for nf-core/ampliseq taxonomy result formatting (conda
+# equivalent of quay.io/biocontainers/r-base:4.2.1). Script uses base R only.
+# Channel NAMES only.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - r-base=4.2.1

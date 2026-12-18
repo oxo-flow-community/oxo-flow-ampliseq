@@ -1,0 +1,9 @@
+# Upstream nf-core/ampliseq PPLACE alignment env (conda equivalent of the
+# mulled-v2 clustalo+pigz image 4cefc385...adbe4fba). Channel NAMES only.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - clustalo=1.2.4
+  - pigz=2.8
