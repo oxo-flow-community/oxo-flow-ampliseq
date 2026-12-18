@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -60,8 +61,12 @@ class Qiime2SidleShellTests(unittest.TestCase):
     def assert_outputs(self, res):
         for rel in res["outputs"]:
             path = os.path.join(res["root"], rel)
-            self.assertTrue(os.path.exists(path), "missing output: " + rel)
-            self.assertGreater(os.path.getsize(path), 0, "empty output: " + rel)
+            if rel.endswith("/"):
+                self.assertTrue(os.path.isdir(path), "missing output dir: " + rel)
+                self.assertTrue(os.listdir(path), "empty output dir: " + rel)
+            else:
+                self.assertTrue(os.path.exists(path), "missing output: " + rel)
+                self.assertGreater(os.path.getsize(path), 0, "empty output: " + rel)
 
     def q2_config(self):
         return self._cfg(
@@ -89,6 +94,90 @@ class Qiime2SidleShellTests(unittest.TestCase):
                                  "%s rc=%s\nstderr:\n%s\nstdout:\n%s" % (
                                      name, res["rc"], res["err"], res["out"]))
                 self.assert_outputs(res)
+                self.assertTrue(os.path.isdir(
+                    os.path.join(res["root"], "work", name)),
+                    "work directory not created: " + name)
+                # normal ANCOM/BC/BC2 level dirs must contain the exported html
+                for rel in res["outputs"]:
+                    if rel.endswith("/"):
+                        self.assertTrue(os.path.isfile(
+                            os.path.join(res["root"], rel, "index.html")),
+                            "normal branch missing index.html in " + rel)
+
+    def test_ancom_one_taxon_warning_branch(self):
+        cfg = self.q2_config()
+        contents = {
+            "intermediates/qiime2/categories_all.txt": "group\n",
+            "intermediates/qiime2/categories_pairwise.txt": "group\n",
+        }
+        expected_dirs = {
+            "qiime2_ancom": 5,
+            "qiime2_ancombc": 10,
+            "qiime2_ancombc2": 5,
+        }
+        for name, ndirs in expected_dirs.items():
+            with self.subTest(rule=name):
+                res = self.run_rule(
+                    name, cfg=cfg, contents=contents,
+                    workspace_files=self.q2_workspace_files(),
+                    extra_env={"STUB_BIOM_ROWS": "1"},
+                )
+                self.assertEqual(res["rc"], 0,
+                                 "%s one-taxon branch failed:\n%s\n%s" % (
+                                     name, res["err"], res["out"]))
+                level_dirs = [o for o in res["outputs"] if o.endswith("/")]
+                self.assertEqual(len(level_dirs), ndirs)
+                for rel in level_dirs:
+                    path = os.path.join(res["root"], rel)
+                    self.assertTrue(os.path.isdir(path), rel)
+                    warn = os.path.join(path, "WARNING.txt")
+                    self.assertTrue(os.path.isfile(warn), "missing warning: " + rel)
+                    with open(warn) as fh:
+                        self.assertIn("less than two rows", fh.read())
+                    self.assertFalse(os.path.exists(os.path.join(path, "index.html")),
+                                     "unexpected html in warning branch: " + rel)
+                for rel in res["outputs"]:
+                    if not rel.endswith("/"):
+                        path = os.path.join(res["root"], rel)
+                        self.assertTrue(os.path.isfile(path), rel)
+                        self.assertGreater(os.path.getsize(path), 0, rel)
+                cmd = {
+                    "qiime2_ancom": "composition ancom ",
+                    "qiime2_ancombc": "composition ancombc ",
+                    "qiime2_ancombc2": "composition ancombc2 ",
+                }[name]
+                self.assertEqual(res["log"].count(cmd), 1,
+                                 "level analyses unexpectedly ran in warning branch")
+
+    def test_qiime2_empty_category_warning_branches(self):
+        cfg = self.q2_config()
+        cases = [
+            ("qiime2_diversity_beta", {
+                "intermediates/qiime2/categories_all.txt": "",
+                "intermediates/qiime2/categories_pairwise.txt": "",
+            }),
+            ("qiime2_ancom", {
+                "intermediates/qiime2/categories_all.txt": "",
+                "intermediates/qiime2/categories_pairwise.txt": "",
+            }),
+            ("qiime2_ancombc", {
+                "intermediates/qiime2/categories_all.txt": "",
+                "intermediates/qiime2/categories_pairwise.txt": "",
+            }),
+            ("qiime2_ancombc2", {
+                "intermediates/qiime2/categories_all.txt": "",
+                "intermediates/qiime2/categories_pairwise.txt": "",
+            }),
+        ]
+        for name, contents in cases:
+            with self.subTest(rule=name):
+                res = self.run_rule(name, cfg=cfg, contents=contents,
+                                    workspace_files=self.q2_workspace_files())
+                self.assertEqual(res["rc"], 0, res["err"])
+                self.assertIn("WARNING: no suitable metadata", res["err"])
+                for rel in res["outputs"]:
+                    self.assertFalse(os.path.exists(os.path.join(res["root"], rel)),
+                                     "warning branch left output: " + rel)
 
     def test_qiime2_failure_stale_and_rerun(self):
         cfg = self.q2_config()
@@ -212,27 +301,89 @@ class Qiime2SidleShellTests(unittest.TestCase):
         self.assertEqual(len(sidle_names), 14)
         for name in sidle_names:
             rule = self.rules[name]
-            regions = [None]
-            if rule["scatter"]:
-                var, source = rule["scatter"]
-                regions = [v.strip() for v in str(cfg[source[len("config."):]]).split(",")]
-            seen_outputs = set()
-            for region in regions:
-                inst = {rule["scatter"][0]: region} if region else None
-                with self.subTest(rule=name, region=region):
-                    res = self.run_rule(name, cfg=cfg, instance=inst, workspace_files=ws)
+            if not rule["scatter"]:
+                with self.subTest(rule=name):
+                    res = self.run_rule(name, cfg=cfg, workspace_files=ws)
                     self.assertEqual(res["rc"], 0,
-                                     "%s (%s) failed:\n%s\n%s" % (
-                                         name, region, res["err"], res["out"]))
+                                     "%s failed:\n%s\n%s" % (name, res["err"], res["out"]))
                     self.assert_outputs(res)
-                    if region:
-                        self.assertTrue(os.path.isdir(
-                            os.path.join(res["root"], "work", name, region)))
-                        for rel in res["outputs"]:
-                            self.assertIn(region, rel)
-                            seen_outputs.add(rel)
-            if rule["scatter"] and seen_outputs:
-                self.assertEqual(len(seen_outputs), len(regions) * len(rule["output"]))
+                    self.assertTrue(os.path.isdir(
+                        os.path.join(res["root"], "work", name)))
+                continue
+            var, source = rule["scatter"]
+            regions = [v.strip() for v in str(cfg[source[len("config."):]]).split(",")]
+            # One shared workspace for all regions: concurrent region
+            # instances must coexist in work/<rule>/<region> and outputs.
+            root = harness.new_workspace()
+            self.addCleanup(shutil.rmtree, root)
+            for path, data in ws.items():
+                full = os.path.join(root, path)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w") as fh:
+                    fh.write(data)
+            jobs = []
+            all_inputs = []
+            for region in regions:
+                shell, inputs, outputs = harness.render_rule(
+                    rule, cfg, region=region)
+                all_inputs.extend(inputs)
+                log_path = os.path.join(root, "stub-%s.log" % region)
+                open(log_path, "w").close()
+                jobs.append((region, shell, outputs, log_path))
+            harness.create_inputs(root, all_inputs)
+            harness.install_stubs(os.path.join(root, ".stubbin"))
+
+            def run_one(job):
+                region, shell, outputs, log_path = job
+                rc, out, err = harness.run_shell(shell, root, log_path=log_path)
+                with open(log_path) as fh:
+                    log = fh.read()
+                return region, rc, out, err, log, outputs
+
+            with ThreadPoolExecutor(max_workers=len(regions)) as pool:
+                results = list(pool.map(run_one, jobs))
+            for region, rc, out, err, log, outputs in results:
+                with self.subTest(rule=name, region=region):
+                    self.assertEqual(rc, 0,
+                                     "%s (%s) failed:\n%s\n%s" % (name, region, err, out))
+                    self.assert_outputs({"root": root, "outputs": outputs})
+                    self.assertTrue(os.path.isdir(
+                        os.path.join(root, "work", name, region)))
+                    for rel in outputs:
+                        self.assertIn(region, rel)
+            # all regions' outputs coexist after concurrent execution
+            for region, _, _, _, _, outputs in results:
+                for rel in outputs:
+                    self.assertTrue(os.path.exists(os.path.join(root, rel)),
+                                    "missing region output: " + rel)
+
+    def test_sidle_tablerecon_exact_filtered_path(self):
+        cfg = self.sidle_config()
+        res = self.run_rule("sidle_tablerecon", cfg=cfg,
+                            workspace_files={"fixtures/ref_tree.qza": "TREE-QZA\n"})
+        self.assertEqual(res["rc"], 0, res["err"])
+        self.assertIn("--i-regional-table V4_table.filtered.qza", res["log"])
+        self.assertIn("--i-regional-table V1V3_table.filtered.qza", res["log"])
+        self.assertNotIn(".qza.filtered.qza", res["log"])
+        for region in ("V4", "V1V3"):
+            self.assertTrue(os.path.isfile(os.path.join(
+                res["root"], "work", "sidle_tablerecon",
+                "%s_table.filtered.qza" % region)))
+
+    def test_qiime2_sidle_shell_contracts(self):
+        for name, rule in sorted(self.rules.items()):
+            if not (name.startswith("qiime2_") or name.startswith("sidle_")):
+                continue
+            sh = rule["shell"]
+            with self.subTest(rule=name):
+                self.assertIn("set -euo pipefail", sh)
+                self.assertIn("trap cleanup_outputs EXIT", sh)
+                self.assertIn("mkdir -p", sh)
+                if "qiime " in sh:
+                    self.assertIn('export XDG_CONFIG_HOME="$ROOT/', sh)
+                    self.assertIn('export MPLCONFIGDIR="$ROOT/', sh)
+                    self.assertIn('export NUMBA_CACHE_DIR="$ROOT/', sh)
+                self.assertNotIn("mapfile", sh)
 
     def test_sidle_failure_stale_and_validation(self):
         cfg = self.sidle_config()

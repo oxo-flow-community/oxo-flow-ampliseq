@@ -92,6 +92,13 @@ class ScriptBehaviorTests(unittest.TestCase):
         self.assertIn("rank_columns.R", phy)
         self.assertIn("rank_columns.R", tse)
 
+    def test_qiime2_skip_qiime_gates(self):
+        rules = harness.load_rules()
+        q2 = sorted(n for n in rules if n.startswith("qiime2_"))
+        self.assertEqual(len(q2), 29)
+        for name in q2:
+            self.assertIn("!config.skip_qiime &&", rules[name]["when"] or "", name)
+
     def test_r_helpers(self):
         rscript = real_rscript()
         if not rscript:

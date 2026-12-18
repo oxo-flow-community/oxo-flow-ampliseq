@@ -88,13 +88,12 @@ class RuleShellTests(unittest.TestCase):
             self.assertEqual(res2["rc"], 0, res2["err"])
             self.assertEqual(self.read_output(res2, res2["outputs"][0]).strip(), "123")
             self.assertIn("python3 scripts/trunclen.py", res2["log"])
-            # failure removes pre-existing stale output and exits non-zero
-            stale = os.path.join(res2["root"], res2["outputs"][0])
-            with open(stale, "w") as fh:
-                fh.write("999")
-            res3 = self.run_rule(name, cfg=self.cfg, fail_cmd="trunclen.py")
+            # failure removes pre-existing stale output in the SAME workspace
+            stale_rel = res2["outputs"][0]
+            res3 = self.run_rule(name, cfg=self.cfg, fail_cmd="trunclen.py",
+                                 workspace_files={stale_rel: "999\n"})
             self.assertNotEqual(res3["rc"], 0)
-            self.assertFalse(os.path.exists(os.path.join(res3["root"], res3["outputs"][0])))
+            self.assertFalse(os.path.exists(os.path.join(res3["root"], stale_rel)))
 
         # filtntrim consumes declared trunclen inputs and forces 0 on readthrough
         contents = {
@@ -104,12 +103,9 @@ class RuleShellTests(unittest.TestCase):
         res = self.run_rule("dada2_filtntrim", instance={"sample": "S1"}, contents=contents)
         self.assertEqual(res["rc"], 0, res["err"])
         self.assertIn(" 253 150 ", res["log"])
-        rt_contents = {
-            "intermediates/dada2/trunclenf.txt": "0\n",
-            "intermediates/dada2/trunclenr.txt": "0\n",
-        }
+        # non-zero stale inputs must still be forced to 0 in readthrough mode
         res = self.run_rule("dada2_filtntrim", cfg=rt_cfg, instance={"sample": "S1"},
-                            contents=rt_contents)
+                            contents=contents)
         self.assertEqual(res["rc"], 0, res["err"])
         self.assertIn(" 0 0 ", res["log"])
         bad_contents = {

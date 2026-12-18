@@ -15,10 +15,17 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MAIN = os.path.join(REPO, "main.oxoflow")
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import rule_harness as harness  # noqa: E402
+
 OXO = os.environ.get("OXO") or shutil.which("oxo-flow")
 if not OXO:
     sys.stderr.write("OXO/oxo-flow binary not found\n")
     sys.exit(2)
+
+ALL_RULES = harness.load_rules()
+ALL_Q2 = sorted(n for n in ALL_RULES if n.startswith("qiime2_"))
 
 
 def set_cfg(text, key, value):
@@ -140,12 +147,24 @@ def main():
                       "qiime2_intax_kraken2", "qiime2_intax_vsearch_lca"],
     )
     check(
+        "qiime2-classifier-with-dada-taxonomy",
+        [
+            ("run_qiime2", "true"),
+            ("qiime_classifier", '"test/fixtures/metadata.tsv"'),
+        ],
+        must_run=["dada2_taxonomy", "qiime2_preptax", "qiime2_classify",
+                  "qiime2_barplot", "qiime2_export_absolute"],
+        must_not_run=["qiime2_intax"],
+    )
+    assert len(ALL_Q2) == 29, "expected 29 qiime2 rules, found %d" % len(ALL_Q2)
+    for q2 in ALL_Q2:
+        when = ALL_RULES[q2]["when"] or ""
+        if "!config.skip_qiime &&" not in when:
+            raise AssertionError("qiime2 rule missing !config.skip_qiime gate: " + q2)
+    check(
         "qiime2-skip-qiime",
         [("run_qiime2", "true"), ("skip_qiime", "true")],
-        must_not_run=["qiime2_inasv", "qiime2_inseq", "qiime2_intax",
-                      "qiime2_barplot", "qiime2_metadata_categories",
-                      "qiime2_diversity_tree", "qiime2_export_absolute",
-                      "qiime2_alphararefaction", "qiime2_diversity_core"],
+        must_not_run=ALL_Q2,
     )
     check(
         "qiime2-skip-downstream",

@@ -274,18 +274,40 @@ def fail_if(cmd):
     if needle and needle in cmd:
         sys.stderr.write("stub failure: " + needle + "\n")
         sys.exit(1)
-def touch(path, text="STUB\n"):
+def need_parent(path):
     p = pathlib.Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text)
+    par = p.parent
+    if str(par) not in ("", ".") and not par.exists():
+        sys.stderr.write("stub: missing parent directory for: " + str(path) + "\n")
+        sys.exit(1)
+def touch(path, text="STUB\n"):
+    need_parent(path)
+    pathlib.Path(path).write_text(text)
 def mkdir(path):
-    pathlib.Path(path).mkdir(parents=True, exist_ok=True)
+    need_parent(path)
+    pathlib.Path(path).mkdir(exist_ok=True)
 '''
 
 STUB_QIIME = STUB_COMMON + r'''
 args = sys.argv[1:]
 cmd = " ".join(args)
 log("qiime " + cmd)
+INPUT_OPTS = {
+    "--i-table", "--i-taxonomy", "--i-sequences", "--i-reads",
+    "--i-reference-reads", "--i-reference-taxonomy", "--i-classifier",
+    "--i-kmer-map", "--i-regional-alignment", "--i-regional-table",
+    "--i-database-map", "--i-database-summary", "--i-reconstruction-map",
+    "--i-reconstruction-summary", "--i-aligned-sequences",
+    "--i-representative-sequences", "--i-reference-database", "--i-pcoa",
+    "--i-distance-matrix", "--i-alpha-diversity", "--i-data", "--i-phylogeny",
+    "--i-alignment", "--input-path", "--m-metadata-file",
+}
+for i, a in enumerate(args):
+    if a in INPUT_OPTS and i + 1 < len(args):
+        p = args[i + 1]
+        if not os.path.exists(p):
+            sys.stderr.write("stub qiime: missing input for %s: %s (cmd: %s)\n" % (a, p, cmd))
+            sys.exit(1)
 fail_if("qiime " + cmd)
 if len(args) >= 2 and args[0] == "tools" and args[1] == "export":
     def opt(name):
@@ -323,7 +345,11 @@ if "core-metrics-phylogenetic" in args:
 i = 0
 while i < len(args):
     a = args[i]
-    if (a.startswith("--o-") or a in ("--output-path", "--output-dir")) and i + 1 < len(args):
+    if a == "--output-dir" and i + 1 < len(args):
+        mkdir(args[i + 1])
+        i += 2
+        continue
+    if (a.startswith("--o-") or a == "--output-path") and i + 1 < len(args):
         touch(args[i + 1])
         i += 2
         continue
@@ -335,15 +361,23 @@ STUB_BIOM = STUB_COMMON + r'''
 args = sys.argv[1:]
 log("biom " + " ".join(args))
 fail_if("biom " + " ".join(args))
-def opt(name):
-    for i, a in enumerate(args):
-        if a == name and i + 1 < len(args):
-            return args[i + 1]
-    return None
-out = opt("-o")
+inp = None
+out = None
+for i, a in enumerate(args):
+    if a == "-i" and i + 1 < len(args):
+        inp = args[i + 1]
+    if a == "-o" and i + 1 < len(args):
+        out = args[i + 1]
+if inp and not os.path.exists(inp):
+    sys.stderr.write("stub biom: missing input: " + inp + "\n")
+    sys.exit(1)
 if out:
     if "--to-tsv" in args:
-        touch(out, "# Constructed from biom file\n#OTU ID\tS1\tS2\nASV_1\t5\t6\nASV_2\t3\t4\n")
+        rows = os.environ.get("STUB_BIOM_ROWS", "2")
+        body = "# Constructed from biom file\n#OTU ID\tS1\tS2\nASV_1\t5\t6\n"
+        if rows != "1":
+            body += "ASV_2\t3\t4\n"
+        touch(out, body)
     else:
         touch(out, "STUB-BIOM\n")
 sys.exit(0)
@@ -355,6 +389,9 @@ script = args[0] if args else ""
 rest = args[1:]
 log("Rscript " + " ".join(args))
 fail_if("Rscript " + " ".join(args))
+if script != "-" and not os.path.exists(script):
+    sys.stderr.write("stub Rscript: missing script: " + script + "\n")
+    sys.exit(1)
 base = os.path.basename(script)
 if script == "-":
     data = sys.stdin.read()
@@ -449,7 +486,8 @@ if target:
     base = os.path.basename(target)
     if base.endswith(".qza"):
         base = base[:-4]
-    mkdir(os.path.join(base, "data"))
+    data_dir = pathlib.Path(base) / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
     touch(os.path.join(base, "data", "taxonomy.tsv"), "X\tBacteria\n")
     touch(os.path.join(base, "data", "dna-sequences.fasta"), ">X\nACGT\n")
 sys.exit(0)

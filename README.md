@@ -46,8 +46,8 @@ sudo mv oxo-flow /usr/local/bin/
 > (the earlier empty-scatter-domain plan failure on v0.30.1/v0.31.0 is fixed
 > by the documented non-empty `sidle_regions = "V4"` placeholder in
 > `main.oxoflow`). CI pins the v0.36.1 release tarball (see
-> `.github/workflows/ci.yml`) and runs the branch plan matrix in
-> `test/test_engine_plan.py`.
+> `.github/workflows/ci.yml`) and runs the SIDLE plan test (`test/sidle_test.sh`)
+> and the branch plan matrix in `test/test_engine_plan.py`.
 
 Alternatively, conda users may `conda install -c bioconda oxo-flow-cli` — note
 the bioconda package may lag behind the release binary; other platform binaries
@@ -170,10 +170,14 @@ upstream's `params` defaults):
   taxonomy reference info, the SBDI/phyloseq/TSE artifacts (when present) and
   the ITS-cut summary are passed as rmarkdown parameters. Set it to `false`
   to enable.
-- **Alternative classification chains** — instead of the DADA2/SBDI-GTDB
-  taxonomy (`skip_dada_taxonomy = true`), exactly one of these can take
-  over (priority order mirrors upstream: pplace-pair > DADA2 > SINTAX >
-  Kraken2 > native QIIME2 > VSEARCH LCA):
+- **Alternative classification chains** — set `skip_dada_taxonomy = true`
+  to replace the DADA2/SBDI-GTDB taxonomy with one of these chains
+  (priority order mirrors upstream: pplace-pair > DADA2 > SINTAX > Kraken2 >
+  native QIIME2 > VSEARCH LCA). The native QIIME2 classifier/ref branch
+  (`qiime_ref_taxonomy` or `qiime_classifier`) may also run alongside DADA2
+  taxonomy — it always occupies the QIIME2 taxonomy slot, and
+  `skip_dada_taxonomy = true` is recommended to avoid also running DADA2
+  taxonomy:
   - **PPLACE phylogenetic placement** — set the `pplace_tree` /
     `pplace_aln` / `pplace_taxonomy` triple (upstream `fasta` + `tree` +
     `tree_taxonomy`). Reads are aligned to the reference with clustalo,
@@ -238,16 +242,20 @@ needs `curl` and `gzip` on the host. A passing bench verdict must not be read
 as evidence that the DADA2 taxonomy or download paths were executed. The
 offline tests in `test/offline_test.sh` cover chunk-failure handling and
 download 416/complete-file behavior with local stubs only (no network).
-`test/test_engine_plan.py` exercises the real engine dry-run matrix for the
-default, readthrough, QIIME2 (default / user-classifier / skip flags), SIDLE
-and skip-flag combinations; `test/test_rule_shells.py` and
-`test/test_qiime2_sidle_shells.py` execute the actual rule shells from a
-clean tree with minimal boundary stubs (cutadapt, qiime, biom, Rscript,
-python3, curl, unzip), including failure/rerun/stale-output assertions; and
-`test/test_behavior.py` executes the taxonomy parser, rank-column filter,
-consensus merge and filtered-pair helpers with Rscript when available
-(explicitly skipped on hosts without R). These are offline branch tests, not
-a live run of the taxonomy download or QIIME2 environments.
+`test/sidle_test.sh` covers SIDLE planning; `test/test_engine_plan.py`
+exercises the real engine dry-run matrix for the default, readthrough,
+QIIME2 (default / user-classifier / classifier-with-DADA-taxonomy / skip
+flags), offline bench profile and skip-flag combinations;
+`test/test_rule_shells.py` and `test/test_qiime2_sidle_shells.py` execute
+the actual rule shells from clean scratch trees with strict boundary stubs
+(cutadapt, qiime, biom, Rscript, python3, curl, unzip) that fail on missing
+parent directories or missing input paths, including failure/rerun/
+stale-output assertions, `<2`-taxa warning branches and shared-root
+concurrent SIDLE scatter regions; and `test/test_behavior.py` executes the
+taxonomy parser, rank-column filter, consensus merge and filtered-pair
+helpers with real Rscript (CI installs base R for this step; hosts without
+R report the subtest as skipped explicitly). These are offline branch tests,
+not a live run of the taxonomy download or QIIME2 environments.
 
 ## Source
 
@@ -270,7 +278,7 @@ pin and upstream's 2026.4 module declaration.
 |---|---|---|---|
 | RENAME_RAW_DATA_FILES | `rename_raw_data_files` | nf-core/ubuntu 20.04 (envs/ubuntu2004.yaml) | identical command (soft links). Upstream 3.0.0 (#1092) moved the process to the Seqera lock image `community.wave.seqera.io/library/bash_coreutils:25e9437236fbb54f`; the port reproduces the baseline-tested `quay.io/nf-core/ubuntu:20.04` tool set in `envs/ubuntu2004.yaml` (documented deviation, see below) |
 | FASTQC | `fastqc` | fastqc 0.12.1 (envs/fastqc.yaml) | identical command; upstream publishes only `*.html` — the port also declares the `*.zip` files because MultiQC consumes them |
-| CUTADAPT_BASIC | `cutadapt` | cutadapt 5.2 (envs/cutadapt.yaml) | identical `ext.args` (`-O 3 -e 0.1 -g/-G --discard-untrimmed`); strict `set -euo pipefail` shell, explicit output-directory creation, stale-output cleanup, `illumina_pe_readthrough` primer guard, and readthrough pass with primer reverse-complements |
+| CUTADAPT_BASIC | `cutadapt` | cutadapt 5.2 (envs/cutadapt.yaml) | identical `ext.args` (`-O 3 -e 0.1 -g/-G`), with `--discard-untrimmed` applied only when primers are configured (empty-primer default means nothing to trim/discard); strict `set -euo pipefail` shell, explicit output-directory creation, stale-output cleanup, `illumina_pe_readthrough` primer guard, and readthrough pass with primer reverse-complements |
 | CUTADAPT_SUMMARY | `cutadapt_summary` | python 3.8.3 (envs/cutadapt-summary.yaml) | `bin/cutadapt_summary.py` (`paired_end` mode) — the 2.18.0 and 3.1.0 bin scripts only split at the first `.`, truncating dotted sample names; the port strips the known output suffixes (`basic_1/2.fastq.gz`, `trimmed_1/2[.trim].fastq.gz`, `.fastq.gz`) so `work/cutadapt/sample.one.basic_1.fastq.gz` normalizes to `sample.one`, matching `merge_stats`'s sample keys (same key-normalization rationale as the `dada2_filtntrim` `ID` column deviation) |
 | CUTADAPT_SUMMARY_MERGE | `cutadapt_summary_merge` | — | copy action |
 | DADA2_QUALITY1 / DADA2_QUALITY2 | `dada2_quality_fw`, `dada2_quality_rv`, `dada2_quality_fw_preprocessed`, `dada2_quality_rv_preprocessed` | r-base 4.2 / dada2 1.26.0 (envs/dada2.yaml pins; the upstream module env pins bioconductor-dada2 1.38.0 / r-base 4.5.2) | upstream runs the same process twice per stage with different prefixes; the port splits each into one rule per prefix |
@@ -292,7 +300,7 @@ pin and upstream's 2026.4 module declaration.
 | QIIME2_DIVERSITY_CORE | `qiime2_diversity_core` | qiime2 2026.1 (envs/qiime2.yaml; upstream 2026.4) | identical core-metrics (sampling depth = min-read-count with `diversity_rarefaction_depth` floor, `UNIFRAC_USE_GPU=N`); the qza outputs feed the alpha/beta/betaord/adonis rules, the 4 distance matrices are exported as tsv |
 | QIIME2_DIVERSITY_ALPHA / BETA / BETAORD / ADONIS | `qiime2_diversity_alpha`, `qiime2_diversity_beta`, `qiime2_diversity_betaord`, `qiime2_diversity_adonis` | qiime2 2026.1 (envs/qiime2.yaml; upstream 2026.4) | identical commands (beta: `--p-pairwise` per distance × metadata category; adonis: `--p-n-jobs 1`, `--p-formula` per comma-separated `qiime_adonis_formula`); upstream fans channels out, the port loops over the category/formula lists in-shell — **data-dependent outputs**: the declared file sets assume the default fixture metadata ("group") / configured formulas |
 | QIIME2_EXPORT_ABSOLUTE / RELASV / RELTAX | `qiime2_export_absolute`, `qiime2_export_relasv`, `qiime2_export_reltax` | qiime2 2026.1 (envs/qiime2.yaml; upstream 2026.4) | identical export + biom convert + collapse/relative-frequency loops over `tax_agglom_min`..`tax_agglom_max` (default 2..6, so the declared outputs cover that range) |
-| QIIME2_ANCOM / ANCOMBC / ANCOMBC2 | `qiime2_ancom`, `qiime2_ancombc`, `qiime2_ancombc2` | qiime2 2026.1 (envs/qiime2.yaml; upstream 2026.4) | identical per-category filtering (`--p-where "${cat}<>''"`), ASV + per-level analyses, `<2`-taxa WARNING branch, ANCOMBC `--p-prv-cut 0.1 --p-lib-cut 500 --p-alpha 0.05 --p-conserve` + da-barplot thresholds, ANCOMBC2 `--p-p-adjust-method "holm" --p-prevalence-cutoff 0.1 --p-alpha 0.05` + `bin/ancombc_volcanoplot.r`; `ancombc_formula`/`ancombc2_formula` variants run on the unfiltered table like upstream. Upstream's error-ignore WARNING files become `<...>.WARNING.txt` next to the export dirs |
+| QIIME2_ANCOM / ANCOMBC / ANCOMBC2 | `qiime2_ancom`, `qiime2_ancombc`, `qiime2_ancombc2` | qiime2 2026.1 (envs/qiime2.yaml; upstream 2026.4) | identical per-category filtering (`--p-where "${cat}<>''"`), ASV + per-level analyses, `<2`-taxa WARNING branch, ANCOMBC `--p-prv-cut 0.1 --p-lib-cut 500 --p-alpha 0.05 --p-conserve` + da-barplot thresholds, ANCOMBC2 `--p-p-adjust-method "holm" --p-prevalence-cutoff 0.1 --p-alpha 0.05` + `bin/ancombc_volcanoplot.r`; `ancombc_formula`/`ancombc2_formula` variants run on the unfiltered table like upstream. Upstream's error-ignore `<2`-taxa branch is preserved: level outputs are declared as result directories containing either the exported `index.html` or a `WARNING.txt` message, so warning levels succeed without requiring a missing html |
 | QIIME2_PREPTAX (incl. EXTRACT + TRAIN) | `qiime2_preptax` | qiime2 2026.1 (envs/qiime2.yaml; upstream 2026.4) | identical: downloads the `qiime_ref_taxonomy_urls` qza pair, `bin/taxref_reformat_qiime_silva138.sh`, imports, `extract-reads` with `primer_fwd`/`primer_rev` (upstream meta keys renamed in 3.0.0 #1027/#1028, the rendered command is unchanged), `fit-classifier-naive-bayes` → `intermediates/qiime2/classifier.qza`; also runs when a user-supplied `qiime_classifier` is set and stages that file to the same declared `classifier.qza` path (skips download/training; upstream renamed `--classifier` → `--qiime_classifier` in 3.0.0 #1027), so `qiime2_classify`'s declared input always has a producer; strict shell with schema/primer/file checks and stale cleanup |
 | QIIME2_TAXONOMY (classify) | `qiime2_classify` | qiime2 2026.1 (envs/qiime2.yaml; upstream 2026.4) | identical `classify-sklearn --p-n-jobs` + tabulate + export to `results/qiime2/taxonomy/`; consumes the staged `intermediates/qiime2/classifier.qza` (trained by preptax or staged from `qiime_classifier`); strict shell with directory creation, stale-output cleanup and fail-closed output validation. In classifier mode the DADA2-taxonomy import (`qiime2_intax`) is gated off and the classifier taxonomy takes over the same `intermediates/qiime2/taxonomy.qza` path. The gate encodes the upstream dispatch priority: classify is skipped when the pplace-pair, SINTAX or Kraken2 branch is active (they rank above native QIIME2) but not by the VSEARCH LCA branch (ranks below — native wins the shared `taxonomy.qza` slot via the `qiime2_intax_vsearch_lca` gate while the vsearch per-tool objects are still produced) |
 | PICRUST | `picrust` | picrust2 2.6.3 (envs/picrust2.yaml) | identical `picrust2_pipeline.py -t epa-ng --remove_intermediate --in_traits EC,KO` + `add_descriptions.py` ×3 (EC/KO/METACYC); the upstream source-message file (filename == message text) is written as `picrust_message.txt`; resource hint process_high + process_medium_memory = 10 cpus / 50G |
@@ -342,14 +350,17 @@ Other notes:
   channel handling.
 - **QIIME2 and SIDLE shell hardening**: all `qiime2_*` and `sidle_*` rules
   run under `set -euo pipefail`, create their `work/` / intermediate /
-  result / cache directories explicitly, clear stale outputs before writing,
-  validate every declared output exists and is non-empty, and install an
-  EXIT trap that removes declared outputs when the rule fails. SIDLE scatter
-  rules (`sidle_trim`, `sidle_dbextract`, `sidle_align`) use a per-region
-  scratch directory (`work/<rule>/<region>`) so parallel region instances do
-  not share scratch files. `qiime2_barplot` declares the actual exported
-  `results/qiime2/barplot/index.html` (the phantom `barplot.html` output was
-  removed).
+  result / cache directories explicitly (cache env paths are absolute under
+  `$ROOT` so they remain valid after a rule `cd`s), clear stale outputs
+  before writing, validate declared file outputs are non-empty and declared
+  result-directory outputs exist and are non-empty (metadata category lists
+  are existence-checked so empty category sets remain representable), and
+  install an EXIT trap that removes declared outputs when the rule fails.
+  SIDLE scatter rules (`sidle_trim`, `sidle_dbextract`, `sidle_align`) use a
+  per-region scratch directory (`work/<rule>/<region>`) so parallel region
+  instances do not share scratch files. `qiime2_barplot` declares the actual
+  exported `results/qiime2/barplot/index.html` (the phantom `barplot.html`
+  output was removed).
 - **Fixed reference label / output names**: the port implements only the
   SBDI-GTDB R11-RS232-1 reference. `dada_ref_taxonomy`,
   `dada_ref_taxonomy_urls` and the title/citation/dbversion keys exist in
@@ -395,7 +406,10 @@ Other notes:
   classifier) and does not turn off the taxonomy import/barplot;
   data-dependent outputs (metadata categories, `tax_agglom_min`/`max`,
   adonis formulas, `<2`-taxa WARNING branches) declare the file set for the
-  default fixture/parameters; PICRUSt always uses the DADA2 source
+  default fixture/parameters; the `<2`-taxa warning branches write
+  `WARNING.txt` inside the declared level result directories (so those
+  branches exit 0 without a missing `index.html`); PICRUSt always uses the
+  DADA2 source
   (upstream switches to the QIIME2-filtered table when `run_qiime2` +
   abundance tables + a taxonomy are available — the port documents the
   DADA2 basis in `results/picrust/picrust_message.txt`); the rarefaction
@@ -520,15 +534,18 @@ VSEARCH LCA, SIDLE), and the engine plan matrix in `test/test_engine_plan.py`
 bench profile, skip_fastqc/skip_multiqc, R-objects/report and consensus).
 It then executes `test/test_behavior.py` (dotted cutadapt sample names; R
 taxonomy-parser, rank-column, consensus-merge and filtered-pair helper tests
-when `Rscript` is available — set `RSCRIPT=/path/to/Rscript` to choose one;
-skipped explicitly otherwise), `test/test_rule_shells.py` (readthrough
-trunclen/cutadapt/filtntrim/summary_report shells and explicit-input denoise
-args with boundary stubs), `test/test_qiime2_sidle_shells.py` (all 29
-`qiime2_*` and 14 `sidle_*` rule shells from a clean tree, failure/stale/
-rerun assertions and SIDLE scatter isolation), and the offline stub tests in
-`test/offline_test.sh` (chunked-taxonomy failure/success, download 416/
-complete-file logic, and header/docs assertions; no network or engine needed
-for the offline script itself). The suite must exit 0.
+with real `Rscript` — CI installs base R, and `RSCRIPT=/path/to/Rscript` can
+override the binary; hosts without R report the subtest as skipped),
+`test/test_rule_shells.py` (readthrough trunclen/cutadapt/filtntrim/
+summary_report shells and explicit-input denoise args with strict boundary
+stubs), `test/test_qiime2_sidle_shells.py` (all 29 `qiime2_*` and 14
+`sidle_*` rule shells from clean trees, `<2`-taxa and empty-category warning
+branches, failure/stale/rerun assertions, exact SIDLE_TABLERECON filtered
+path checks, and shared-root concurrent SIDLE scatter execution), and the
+offline stub tests in `test/offline_test.sh` (chunked-taxonomy failure/
+success, download 416/complete-file logic, and header/docs assertions; no
+network or engine needed for the offline script itself). The suite must exit
+0.
 
 ## License
 
