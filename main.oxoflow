@@ -708,7 +708,7 @@ echo -e "ITSx\t-t all --preserve T --date F --positions F --graphical F --save_r
 '''
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/itsx:1.1.3--hdfd78af_1"
+conda = "envs/itsx.yaml"
 
 [rules.resources]
 threads = 6
@@ -784,7 +784,7 @@ echo -e "ITSxRust\t" > {output[2]}
 '''
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/itsxrust:0.3.0--h70df5c0_0"
+conda = "envs/itsxrust.yaml"
 
 [rules.resources]
 threads = 6
@@ -1053,7 +1053,7 @@ qiime tools import --input-path work/qiime2_inasv/table.biom --type 'FeatureTabl
 tags = ["qiime2"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1073,7 +1073,7 @@ qiime tools import --input-path {input[0]} --type 'FeatureData[Sequence]' --outp
 tags = ["qiime2"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1099,7 +1099,7 @@ qiime tools import --input-path work/qiime2_inasv_its/table.biom --type 'Feature
 tags = ["qiime2", "its"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1119,7 +1119,7 @@ qiime tools import --input-path {input[0]} --type 'FeatureData[Sequence]' --outp
 tags = ["qiime2", "its"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1141,7 +1141,7 @@ qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTa
 tags = ["qiime2"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1169,7 +1169,7 @@ qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTa
 tags = ["qiime2"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1191,7 +1191,7 @@ qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTa
 tags = ["qiime2"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1216,7 +1216,7 @@ qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTa
 tags = ["qiime2"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1238,7 +1238,7 @@ qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTa
 tags = ["qiime2"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1263,7 +1263,7 @@ qiime tools export --input-path work/qiime2_barplot/taxa-bar-plots.qzv --output-
 tags = ["qiime2", "visualization"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1339,7 +1339,7 @@ qiime tools export --input-path {output[0]} --output-path results/qiime2/phyloge
 tags = ["qiime2", "diversity"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 6
@@ -1365,7 +1365,7 @@ qiime tools import --type 'Phylogeny[Rooted]' --input-path {input[0]} --output-p
 tags = ["qiime2", "diversity"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1404,7 +1404,7 @@ qiime tools export --input-path work/qiime2_alphararefaction/alpha-rarefaction.q
 tags = ["qiime2", "diversity"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1465,7 +1465,7 @@ done
 tags = ["qiime2", "diversity"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 6
@@ -1502,7 +1502,7 @@ done
 tags = ["qiime2", "diversity"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1548,7 +1548,7 @@ done
 tags = ["qiime2", "diversity"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1584,7 +1584,7 @@ done
 tags = ["qiime2", "diversity"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1624,7 +1624,7 @@ done
 tags = ["qiime2", "diversity"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1676,7 +1676,7 @@ done
 tags = ["qiime2", "export"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1701,7 +1701,7 @@ biom convert -i work/qiime2_export_relasv/relative-table-ASV/feature-table.biom 
 tags = ["qiime2", "export"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1735,7 +1735,7 @@ done
 tags = ["qiime2", "export"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1796,7 +1796,7 @@ done
 tags = ["qiime2", "differential-abundance"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1874,7 +1874,7 @@ done
 tags = ["qiime2", "differential-abundance"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 2
@@ -1956,7 +1956,7 @@ done
 tags = ["qiime2", "differential-abundance"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 6
@@ -1996,7 +1996,7 @@ qiime feature-classifier fit-classifier-naive-bayes --i-reference-reads ref-seq-
 tags = ["qiime2", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 10
@@ -2037,7 +2037,7 @@ cp work/qiime2_classify/taxonomy.qza {output[0]}
 tags = ["qiime2", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/qiime2/amplicon:2026.1"
+conda = "envs/qiime2.yaml"
 
 [rules.resources]
 threads = 10
@@ -2125,7 +2125,7 @@ cp EC_pred_metagenome_unstrat_descrip.tsv KO_pred_metagenome_unstrat_descrip.tsv
 tags = ["functional-prediction"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/picrust2:2.6.3--pyhdfd78af_0"
+conda = "envs/picrust2.yaml"
 
 [rules.resources]
 threads = 10
@@ -2682,7 +2682,7 @@ clustalo -i query.fasta --profile1 refseq.fasta --threads={threads} --force -o >
 tags = ["pplace", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/mulled-v2-4cefc38542f86c17596c29b35a059de10387c6a7:adbe4fbad680f9beb083956d79128039a727e7b3-0"
+conda = "envs/clustalo.yaml"
 
 [rules.resources]
 threads = 2
@@ -2717,7 +2717,7 @@ cp reference.fasta.gz "$OLDPWD/intermediates/pplace/split.reference.fasta.gz"
 tags = ["pplace", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/epa-ng:0.3.8--h9a82719_1"
+conda = "envs/epa-ng.yaml"
 
 [rules.resources]
 threads = 2
@@ -2759,7 +2759,7 @@ if [ -e epa_info.log ]; then cp epa_info.log "$OLDPWD/intermediates/pplace/epa_i
 tags = ["pplace", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/epa-ng:0.3.8--h9a82719_1"
+conda = "envs/epa-ng.yaml"
 
 [rules.resources]
 threads = 2
@@ -2787,7 +2787,7 @@ cp grafted.newick "$OLDPWD/intermediates/pplace/grafted.newick"
 tags = ["pplace", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/gappa:0.9.0--h077b44d_0"
+conda = "envs/gappa.yaml"
 
 [rules.resources]
 threads = 2
@@ -2825,7 +2825,7 @@ cp assign.taxonomy.profile.tsv assign.taxonomy.labelled_tree.newick assign.taxon
 tags = ["pplace", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/gappa:0.9.0--h077b44d_0"
+conda = "envs/gappa.yaml"
 
 [rules.resources]
 threads = 2
@@ -2855,7 +2855,7 @@ cp heattree.newick heattree.colours.txt "$OLDPWD/intermediates/pplace/"
 tags = ["pplace", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/gappa:0.9.0--h077b44d_0"
+conda = "envs/gappa.yaml"
 
 [rules.resources]
 threads = 2
@@ -2914,7 +2914,7 @@ cp reformat_tax.tsv "$OLDPWD/results/pplace/reformat_{config.pplace_name}.taxono
 tags = ["pplace", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/pandas:1.1.5"
+conda = "envs/pandas.yaml"
 
 [rules.resources]
 threads = 1
@@ -2958,7 +2958,7 @@ tags = ["kraken2", "taxonomy"]
 # Upstream untar env (coreutils/grep/gzip/lbzip2/sed/tar) — wave container
 # built from that env, matching the port's container-pinning convention
 # (quay mulled hash for this env is not verifiable).
-singularity = "docker://community.wave.seqera.io/library/coreutils_grep_gzip_lbzip2_pruned:838ba80435a629f8"
+conda = "envs/biocontainers-base.yaml"
 
 [rules.resources]
 threads = 1
@@ -2993,7 +2993,7 @@ cp ASV_tax.kraken2.classifiedreads.txt "$OLDPWD/intermediates/kraken2/ASV_tax.kr
 tags = ["kraken2", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/kraken2_coreutils_pigz:920ecc6b96e2ba71"
+conda = "envs/kraken2.yaml"
 
 [rules.resources]
 threads = 4
@@ -3033,7 +3033,7 @@ cp ASV_tax.kraken2.into-qiime2.tsv "$OLDPWD/results/kraken2/ASV_tax.kraken2.into
 tags = ["kraken2", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/r-base:4.2.1"
+conda = "envs/r-base.yaml"
 
 [rules.resources]
 threads = 2
@@ -3076,7 +3076,7 @@ cp sintaxdb.fa.gz ref_taxonomy_sintax.txt "$OLDPWD/intermediates/sintax/"
 tags = ["sintax", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://docker.io/biocontainers/biocontainers:v1.2.0_cv1"
+conda = "envs/biocontainers-base.yaml"
 
 [rules.resources]
 threads = 1
@@ -3106,7 +3106,7 @@ cp ASV_tax.sintax.tsv "$OLDPWD/intermediates/sintax/ASV_tax.sintax.tsv"
 tags = ["sintax", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/vsearch:2.31.0--hd2be7a0_0"
+conda = "envs/vsearch.yaml"
 
 [rules.resources]
 threads = 1
@@ -3139,7 +3139,7 @@ cp sintax_format.tsv "$OLDPWD/results/sintax/ASV_tax.sintax_format.tsv"
 tags = ["sintax", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://docker.io/biocontainers/biocontainers:v1.2.0_cv1"
+conda = "envs/biocontainers-base.yaml"
 
 [rules.resources]
 threads = 1
@@ -3180,7 +3180,7 @@ cp sintaxdb.fa.gz ref_taxonomy_vsearch_lca.txt "$OLDPWD/intermediates/vsearch_lc
 tags = ["vsearch", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://docker.io/biocontainers/biocontainers:v1.2.0_cv1"
+conda = "envs/biocontainers-base.yaml"
 
 [rules.resources]
 threads = 1
@@ -3212,7 +3212,7 @@ cp ASV_tax.txt "$OLDPWD/intermediates/vsearch_lca/ASV_tax_vsearch_lca.txt"
 tags = ["vsearch", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/vsearch:2.31.0--hd2be7a0_0"
+conda = "envs/vsearch.yaml"
 
 [rules.resources]
 threads = 1
@@ -3244,7 +3244,7 @@ cp vsearch_lca_format.tsv "$OLDPWD/results/vsearch_lca/ASV_tax.vsearch_lca_forma
 tags = ["vsearch", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://docker.io/biocontainers/biocontainers:v1.2.0_cv1"
+conda = "envs/biocontainers-base.yaml"
 
 [rules.resources]
 threads = 1
@@ -3302,7 +3302,7 @@ cp work/sidle_db_prep/db_taxonomy.txt work/sidle_db_prep/db_sequences.fasta work
 tags = ["sidle", "reference"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 1
@@ -3339,7 +3339,7 @@ cp db_sequences.qza db_taxonomy.qza "$OLDPWD/intermediates/sidle/"
 tags = ["sidle", "reference"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 2
@@ -3368,7 +3368,7 @@ cp db_alignedsequences.qza "$OLDPWD/intermediates/sidle/"
 tags = ["sidle", "reference"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 2
@@ -3407,7 +3407,7 @@ cp db_filtered_sequences.qza db_filtered_sequences_tax.qza "$OLDPWD/intermediate
 tags = ["sidle", "reference"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 2
@@ -3448,7 +3448,7 @@ cp table.qza rep-seqs.qza "$OLDPWD/intermediates/sidle/asv/"
 tags = ["sidle"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 2
@@ -3489,7 +3489,7 @@ cp {region}_table.qza {region}_rep-seqs.qza "$OLDPWD/intermediates/sidle/trimmed
 tags = ["sidle"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 2
@@ -3530,7 +3530,7 @@ cp {region}_kmers.qza {region}_kmer-map.qza "$OLDPWD/intermediates/sidle/dbextra
 tags = ["sidle", "reference"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 4
@@ -3564,7 +3564,7 @@ cp {region}_align-map.qza "$OLDPWD/intermediates/sidle/align/"
 tags = ["sidle"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 4
@@ -3615,7 +3615,7 @@ cp reconstruction_map.qza reconstruction_summary.qza "$OLDPWD/intermediates/sidl
 tags = ["sidle"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 4
@@ -3677,7 +3677,7 @@ cp reconstructed_feature-table.tsv "$OLDPWD/intermediates/sidle/reconstructed_fe
 tags = ["sidle"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 4
@@ -3712,7 +3712,7 @@ cp exported_tax/taxonomy.tsv "$OLDPWD/intermediates/sidle/reconstruction_taxonom
 tags = ["sidle"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 2
@@ -3744,7 +3744,7 @@ Rscript "$OLDPWD/scripts/sidle_filttax.R" {input[0]} {input[1]} "$OLDPWD/results
 tags = ["sidle", "taxonomy"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 1
@@ -3780,7 +3780,7 @@ cp exported_seqs/dna-sequences.fasta "$OLDPWD/results/sidle/reconstructed_fragme
 tags = ["sidle"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 2
@@ -3821,7 +3821,7 @@ cp reconstructed_tree.qza "$OLDPWD/results/sidle/reconstructed_tree.qza"
 tags = ["sidle", "tree"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 4
@@ -3864,7 +3864,7 @@ cp taxonomy.qza table.qza "$OLDPWD/intermediates/qiime2/"
 tags = ["qiime2", "sidle"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 2
@@ -3890,7 +3890,7 @@ qiime tools import --type 'Phylogeny[Rooted]' --input-path {input[0]} --output-p
 tags = ["qiime2", "sidle", "diversity"]
 
 [rules.environment]
-singularity = "docker://nf-core/pipesidle:0.1.0-beta"
+conda = "envs/sidle.yaml"
 
 [rules.resources]
 threads = 2

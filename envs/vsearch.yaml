@@ -1,0 +1,8 @@
+# Upstream nf-core/ampliseq VSEARCH taxonomy env (conda equivalent of
+# quay.io/biocontainers/vsearch:2.31.0--hd2be7a0_0). Channel NAMES only.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - vsearch=2.31.0

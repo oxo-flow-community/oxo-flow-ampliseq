@@ -1,0 +1,31 @@
+# SIDLE multi-region QIIME2 runtime: conda equivalent of the
+# nf-core/pipesidle:0.1.0-beta image (README fidelity: qiime2 2021.4 +
+# rescript + q2-sidle + q2-fragment-insertion/sepp). QIIME2 2021.4 is only
+# available on its legacy channel; q2-sidle and RESCRIPt are installed from
+# pinned upstream commits because neither is published to a conda channel.
+channels:
+  - qiime2/label/r2021.4
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.8
+  - qiime2=2021.4
+  - q2-types=2021.4
+  - q2-feature-classifier=2021.4
+  - q2-fragment-insertion=2021.4
+  - biom-format=2.1.10
+  - pandas=1.2.4
+  - numpy=1.20.2
+  - scipy=1.6.2
+  - scikit-bio=0.5.6
+  - dask=2022.2.1
+  - distributed=2022.2.1
+  - regex
+  - mafft
+  - pip
+  - pip:
+      # RESCRIPt tag 2021.4.0.dev0 and q2-sidle 0.1.0-beta at the commit
+      # pinned by q2-sidle's tested legacy recipe (2021.4 runtime).
+      - git+https://github.com/bokulich-lab/RESCRIPt.git@9441149bc4f6d03bbb12c8e3b4105fd3bb9f9608
+      - git+https://github.com/jwdebelius/q2-sidle.git@35589ef2df684df597369ed722dc31e84208a3b2

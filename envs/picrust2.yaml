@@ -1,0 +1,8 @@
+# Upstream nf-core/ampliseq PICRUSt2 module env (conda equivalent of
+# quay.io/biocontainers/picrust2:2.6.3--pyhdfd78af_0). Channel NAMES only.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - picrust2=2.6.3

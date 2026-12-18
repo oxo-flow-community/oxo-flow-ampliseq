@@ -22,7 +22,7 @@ taxonomy, each feeding the same QIIME2 taxonomy slot plus per-tool
 phyloseq/TreeSummarizedExperiment objects —, an overall per-sample read-tracking
 summary, and a MultiQC report. A QIIME2 taxa barplot over your sample metadata
 is also ported but gated behind `run_qiime2 = true` (default `false` — the
-QIIME2 container is ~20GB unpacked).
+QIIME2 conda environment is ~20GB unpacked).
 Optional branches (off by default) add the SBDI Sweden biodiversity submission
 export, phyloseq / TreeSummarizedExperiment R objects, and an Rmd-based HTML
 summary report that aggregates everything into one document.
@@ -72,14 +72,13 @@ cd oxo-flow-ampliseq
 - **Compute** — up to **10 CPUs / 20 GB** per rule: `dada2_denoising`
   (48 h time limit) and `dada2_taxonomy` (24 h time limit). Most rules need
   1–6 CPUs / 1–6 GB (FastQC, cutadapt, DADA2 quality/stats, QIIME2 imports).
-- **Tool delivery** — the default 16S path is fully conda-resolved: every
-  rule it executes (renaming, FastQC, cutadapt + summary, DADA2, taxonomy
-  reformatting, MultiQC) reads a pinned conda environment file under
-  `envs/` (named per-row in the fidelity table). The optional branches —
-  QIIME2/PPLACE/Kraken2/SINTAX/VSEARCH-LCA/PICRUSt/SIDLE/ITSx — still run
-  from pinned container images and need Docker or Singularity at runtime.
-  The host additionally needs `curl` for the taxonomy-database download
-  rule and network access to figshare.
+- **Tool delivery** — every rule (default path and all optional branches:
+  QIIME2/PPLACE/Kraken2/SINTAX/VSEARCH-LCA/PICRUSt/SIDLE/ITSx/PICRUSt2)
+  reads a pinned conda environment file under `envs/` (named per-row in the
+  fidelity table). No Docker or Singularity runtime is required; upstream
+  image tags are retained as provenance comments/rows. The host additionally
+  needs `curl` for the taxonomy-database download rule and network access to
+  figshare.
 
 ## Usage
 
@@ -111,10 +110,11 @@ points at the sample metadata TSV for the barplot (default
 `skip_fastqc` requires `skip_multiqc` too, and `skip_taxonomy` /
 `skip_dada_taxonomy` additionally gate the QIIME2 taxonomy import and barplot.
 **`run_qiime2`** (default `false`) gates all QIIME2 rules — they are not part
-of the port's default execution path: they run in the
-`quay.io/qiime2/amplicon` container (~20GB unpacked, ~25GB free disk
-needed for the pull; no conda qiime2 exists on common mirrors). Upstream
-runs qiime2 always — set `run_qiime2 = true` (with the disk) to enable.
+of the port's default execution path: they run in the `envs/qiime2.yaml`
+conda environment built from the official QIIME2 2026.1 amplicon channel
+(~20GB unpacked; URL channel, so CN users may need to proxy/configure a
+mirror for it). Upstream runs qiime2 always — set `run_qiime2 = true` (with
+the disk) to enable.
 
 Branches ported on top of the default path (all off by default, matching
 upstream's `params` defaults):
@@ -278,7 +278,7 @@ in `NOTICE.md`.
 | QIIME2_INTAX/INTREE (SIDLE replacement) | `qiime2_intax_sidle`, `qiime2_intree_sidle` | pipesidle 0.1.0-beta | the reconstructed taxonomy + table are imported into the SHARED `intermediates/qiime2/taxonomy.qza`/`table.qza` slots (the SIDLE table REPLACES the DADA2 ASV table downstream, as upstream — "any ASV postprocessing is not allowed"); the SEPP `results/sidle/reconstructed_tree.nwk` replaces the de-novo `qiime2_diversity_tree` on the full SIDLE branch (tree + aln + tax all set). When no SIDLE tree is configured the de-novo tree still runs on the DADA2 rep-seqs |
 | — (not ported) | — | — | nanopore branch (`--sequencing_type nanopore`, renamed from `--nanopore` in 3.0.0 #1027 — the 2.18.0 codebase had no nanopore code, docs only), syncom controls (`params.syncom` — absent from the 2.18.0 codebase, never revived), the PPLACE_SHEET variant (`params.pplace_sheet`, hmmer-based) and the hmmer/mafft `pplace_alnmethod` branches — not ported; the non-clustalo placement branches are non-default upstream |
 | — (upstream 3.0.0/3.1.0 additions, not ported — see "Declined 3.x deltas" below) | — | — | Savont ONT/PacBio ASV calling (`--asv_calling`, `SAVONT_ASV`/`SAVONT_EXPORT`, CHOPPER/PORECHOP_ABI #1026), the `--sequencing_type`/`--input` samplesheet rework (#1027/#1032), expected-data comparison (`--expected_*`, COMPARE_* #1021), multi-database DADA2 taxonomy + `--consolidate_taxonomies` (#1056/#1062/#1133), summary tables `ampliseq.counts.tsv.gz`/parquet/`ampliseq.taxonomy.*.tsv.gz` (#1052/#1063, DUCKDB_TABLE2PARQUET), per-rank `<rank>_confidence` taxonomy columns (#1042), top-rank Domain semantics (#1084), MIDORI2/GloSED database catalogue additions (#1078/#1132) — all documented un-adopted with rationale below |
-| softwareVersionsToYAML + `versions.yml` collection (`pipeline_info/nf_core_ampliseq_software_mqc_versions.yml`, mixed into MultiQC inputs) | engine-native export: `oxo-flow report --versions-yml <file> main.oxoflow` | — | oxo-flow ≥ 0.17.0 exports an nf-core-style `versions.yml` derived statically from the workflow declarations: one entry per rule with the pinned container tag or conda env file + its sha256, plus a `references:` section fed by the workflow's `[[reference_db]]` blocks (SBDI-GTDB R11-RS232-1 here). Deviation: it is a standalone CI-diff artifact, not a per-process runtime capture — upstream records each tool's runtime version at execution time and mixes the collected file into MultiQC, while the export reflects the pinned versions in the definition (resolved runtime package versions depend on the execution environment). Per-rule `versions.yml` emission inside every command is deliberately not replicated (it would change every rule's command while the default plan stays byte-identical). |
+| softwareVersionsToYAML + `versions.yml` collection (`pipeline_info/nf_core_ampliseq_software_mqc_versions.yml`, mixed into MultiQC inputs) | engine-native export: `oxo-flow report --versions-yml <file> main.oxoflow` | — | oxo-flow ≥ 0.17.0 exports an nf-core-style `versions.yml` derived statically from the workflow declarations: one entry per rule with the pinned conda env file + its sha256, plus a `references:` section fed by the workflow's `[[reference_db]]` blocks (SBDI-GTDB R11-RS232-1 here). Deviation: it is a standalone CI-diff artifact, not a per-process runtime capture — upstream records each tool's runtime version at execution time and mixes the collected file into MultiQC, while the export reflects the pinned versions in the definition (resolved runtime package versions depend on the execution environment). Per-rule `versions.yml` emission inside every command is deliberately not replicated (it would change every rule's command while the default plan stays byte-identical). |
 | MERGE_STATS_STD | `merge_stats` | r-base 4.2 (envs/dada2.yaml pin; upstream declares the Wave image bioconductor-dada2_r-base_r-digest_tbb:38acac09bac46f36 — a lock digest tag carrying no human-readable tool version) | identical merge by `sample` |
 | DB download (launcher) | `download_taxonomy_db` | curl | upstream downloads the reference DB in the Nextflow launcher (`file(url)`); the port makes it an explicit system-backend rule using `scripts/download_verified_gz.sh`: existing gzip-valid outputs are skipped without network, partial `.part` downloads resume, range rejection (curl rc 22/33/36, e.g. HTTP 416) or a curl-8.x rc-0 416/corrupt part restarts once from byte 0, and outputs publish only after `gzip -t` passes |
 | FORMAT_TAXONOMY | `format_taxonomy` | nf-core/ubuntu 20.04 (envs/ubuntu2004.yaml) | `bin/taxref_reformat_sbdi-gtdb.sh` from the 2.18.0 baseline (upstream reworked that script in 3.x: the 2.18.0-side `file -L` gzip sniff was replaced by a content-based `gunzip -c … | head -n 1` probe and a domain-repeat de-duplication `sed` handling incl. the `Reversed:_` prefix was added — the port keeps the baseline 2.18.0 form, none of the 3.x rework, and its `scripts/` copy self-labels accordingly); runs in a scratch dir (the script globs `*`). Upstream 2.18.0 declared the legacy `biocontainers:v1.2.0_cv1` container; 3.0.0 (#1086, fixes the hanging legacy singularity pull) moved FORMAT_TAXONOMY* and RENAME_RAW_DATA_FILES to the Seqera lock images `community.wave.seqera.io/library/bash_coreutils_findutils_gawk_pruned:63fbf75c749fd019` / `bash_coreutils:25e9437236fbb54f`; the port reproduces its baseline-tested `quay.io/nf-core/ubuntu:20.04` tool set in `envs/ubuntu2004.yaml` (documented deviation — adopting an un-tested image swap needs a fresh live test) |
@@ -344,10 +344,10 @@ Other notes:
   (`oxo-flow report --versions-yml <file> main.oxoflow`) surfaces in its
   `references:` section; upstream records the equivalent in its
   `workflow_manifest`/summary report instead.
-- Deviations: the QIIME2 rules pin the container at
-  `quay.io/qiime2/amplicon:2026.1` (upstream modules use `2026.4` — the
-  version the port was built against; QIIME2 rules are not exercised by the
-  offline bench profile, which also gates them off by `run_qiime2 = false`);
+- Deviations: the QIIME2 rules pin the conda distribution at 2026.1
+  (`envs/qiime2.yaml`; upstream modules use 2026.4 — the version the port
+  was built against; QIIME2 rules are not exercised by the offline bench
+  profile, which also gates them off by `run_qiime2 = false`);
   `skip_qiime_downstream`
   scopes to the newly ported downstream rules (diversity, exports, ANCOM,
   classifier) and does not turn off the taxonomy import/barplot;
@@ -383,12 +383,10 @@ Other notes:
   placement path is implemented (upstream default, see the not-ported
   row above); the Kraken2 DB is staged from a pre-built directory via a
   `db.ready` marker instead of upstream's UNTAR channel, and the Kraken2
-  chain runs in the upstream-declared community.wave.seqera.io Wave
-  containers while the SINTAX/VSEARCH format rules keep the 2.18.0-era
-  upstream `docker.io/biocontainers/biocontainers:v1.2.0_cv1` declaration
-  (at 3.1.0 those modules declare the Seqera lock /
-  `biocontainers/python:3.9` images — the legacy pin is the port's
-  documented baseline-era deviation); the per-tool
+  chain runs in `envs/kraken2.yaml` and the SINTAX/VSEARCH format rules in
+  `envs/biocontainers-base.yaml` (conda equivalents of the upstream Wave
+  containers and the legacy `biocontainers:v1.2.0_cv1` /
+  `biocontainers/python:3.9` images); the per-tool
   phyloseq/TSE variants read already-normalized tables (the
   PHYLOSEQ_INTAX `reformat_tax_for_phyloseq.py` step is folded into the
   chain's format rule) and the TSE variants fall back to the grafted
@@ -411,9 +409,10 @@ Other notes:
   uses `toSortedList`); scattered outputs are named `{region}`-only
   (upstream appends the trim length, e.g. `V4_253`); and
   `sidle_min_counts` feeds the prefilter script directly (upstream
-  `task.ext.min_counts`, default 0). All SIDLE rules run in the
-  upstream-declared `docker://nf-core/pipesidle:0.1.0-beta` image
-  (qiime2 2021.4 + q2-sidle 0.1.0-beta + sepp 4.3.10).
+  `task.ext.min_counts`, default 0). All SIDLE rules run in
+  `envs/sidle.yaml` (conda equivalent of the upstream
+  `nf-core/pipesidle:0.1.0-beta` image: qiime2 2021.4 + RESCRIPt + q2-sidle
+  pinned commits + q2-fragment-insertion/sepp).
 - Declined 3.0.0/3.1.0 deltas (deliberately un-adopted in this re-port —
   each needs a live-test or a semantic judgement beyond validate/lint/
   dry-run coverage; the fidelity rows above keep the port's state):

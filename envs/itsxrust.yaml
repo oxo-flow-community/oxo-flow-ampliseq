@@ -1,0 +1,8 @@
+# Upstream nf-core/ampliseq ITSxRust module env (conda equivalent of
+# quay.io/biocontainers/itsxrust:0.3.0--h70df5c0_0). Channel NAMES only.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - itsxrust=0.3.0

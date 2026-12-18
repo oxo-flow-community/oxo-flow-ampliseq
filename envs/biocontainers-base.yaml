@@ -1,0 +1,17 @@
+# Minimal base utilities matching the legacy upstream
+# biocontainers:v1.2.0_cv1 / coreutils_grep_gzip_lbzip2_pruned images used by
+# SINTAX/VSEARCH-LCA format helpers and Kraken2 DB staging: POSIX text tools
+# (coreutils, grep, gzip, tar) plus Python 3 for the repo's converter scripts.
+# Channel NAMES only; coreutils/grep/gzip/tar are pinned to conda-forge
+# releases contemporary with the port. Python 3.9 matches the port's
+# biocontainers/python:3.9 helper image note.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.9
+  - coreutils=9.5
+  - grep=3.11
+  - gzip=1.13
+  - tar=1.35

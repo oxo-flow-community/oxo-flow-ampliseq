@@ -1,0 +1,9 @@
+# Upstream nf-core/ampliseq GAPPA placement-postprocessing env (conda
+# equivalent of quay.io/biocontainers/gappa:0.9.0--h077b44d_0). Channel
+# NAMES only.
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - gappa=0.9.0
