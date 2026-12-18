@@ -43,9 +43,16 @@ truncq = 2
 min_len = 50
 max_len = "Inf"
 max_ee = 2
-seed = 100
+seed = 100            # applied via set.seed() in the DADA2 R scripts and vsearch --randseed
 sample_inference = "pooled"   # "independent" | "pooled" | "pseudo"; upstream default flipped independent->pooled in 3.0.0 (#1027)
-mergepairs_strategy = "merge"      # "merge" | "consensus" | "concatenate"
+mergepairs_strategy = "merge"      # "merge" | "consensus" | "concatenate" (consensus = upstream conditional merge/concatenate)
+# upstream mergepairs_consensus_* defaults (used when mergepairs_strategy = "consensus")
+mergepairs_consensus_match = 1
+mergepairs_consensus_mismatch = -2
+mergepairs_consensus_gap = -4
+mergepairs_consensus_minoverlap = 12
+mergepairs_consensus_maxmismatch = 0
+mergepairs_consensus_percentile_cutoff = 0.001
 # --- DADA2 taxonomy assignment ---
 # NOTE: the port implements the SBDI-GTDB R11-RS232-1 reference only. The
 # output names under results/dada2/ (ASV_tax.sbdi-gtdb_R11-RS232-1.tsv,
@@ -91,8 +98,9 @@ run_qiime2 = false
 # --- ITS branch (upstream params.illumina_pe_readthrough / cut_its /
 #     its_partial / its_extractor — all default off -> 16S path) ---
 illumina_pe_readthrough = false   # fungal ITS long reads: skip quality-based
-                          # truncation (truncLen=0) + a second cutadapt
-                          # read-through pass removing revcomp primers
+                          # truncation (truncLen=0; trunclen rules emit 0
+                          # placeholders) + a second cutadapt read-through pass
+                          # removing revcomp primers (requires primer_fwd/rev)
 cut_its = "none"          # "none" | "full" | "its1" | "its2"
 its_partial = 0           # keep partial ITS hits (ITSx --partial N)
 its_extractor = "itsx"    # "itsx" | "itsxrust"
@@ -259,16 +267,22 @@ output = [
     "intermediates/cutadapt/{sample}.trimmed_2.trim.fastq.gz",
     "results/cutadapt/{sample}.trimmed.cutadapt.log",
 ]
-shell = """
+shell = '''
+set -euo pipefail
+if [ "{config.illumina_pe_readthrough}" = "true" ] && { [ -z "{config.primer_fwd}" ] || [ -z "{config.primer_rev}" ]; }; then
+    echo "ERROR: illumina_pe_readthrough requires non-empty primer_fwd and primer_rev" >&2
+    exit 1
+fi
+mkdir -p work/cutadapt results/cutadapt intermediates/cutadapt
+rm -f work/cutadapt/{sample}.basic_1.fastq.gz work/cutadapt/{sample}.basic_2.fastq.gz {output[0]} {output[1]} {output[2]}
 args=""
-[ -n "{config.primer_fwd}" ] && args="$args -g {config.primer_fwd}"
-[ -n "{config.primer_rev}" ] && args="$args -G {config.primer_rev}"
+if [ -n "{config.primer_fwd}" ]; then args="$args -g {config.primer_fwd}"; fi
+if [ -n "{config.primer_rev}" ]; then args="$args -G {config.primer_rev}"; fi
 # With no primers configured there is nothing to trim, so nothing may be
 # discarded (live: empty-primer default + unconditional --discard-untrimmed
 # emptied the fixture — 20-byte gzips, DADA2 saw zero reads).
 DISCARD=""
-[ -n "$args" ] && DISCARD="--discard-untrimmed"
-mkdir -p work/cutadapt
+if [ -n "$args" ]; then DISCARD="--discard-untrimmed"; fi
 # basic pass (upstream CUTADAPT_BASIC); outputs land in the shared workdir
 cutadapt --cores {threads} --minimum-length 1 -O {config.cutadapt_min_overlap} -e {config.cutadapt_max_error_rate} $args $DISCARD -o work/cutadapt/{sample}.basic_1.fastq.gz -p work/cutadapt/{sample}.basic_2.fastq.gz {input[0]} {input[1]} > {output[2]}
 # illumina_pe_readthrough: second read-through pass removes the reverse-complement
@@ -276,14 +290,19 @@ cutadapt --cores {threads} --minimum-length 1 -O {config.cutadapt_min_overlap} -
 # ext.args -a primer_rev_revcomp -A primer_fwd_revcomp); DADA2 then runs
 # with truncLen=0 (no quality-based truncation for long ITS reads).
 if [ "{config.illumina_pe_readthrough}" = "true" ]; then
-    RV_REVCOMP=$(python3 scripts/revcomp.py {config.primer_rev})
-    FW_REVCOMP=$(python3 scripts/revcomp.py {config.primer_fwd})
+    RV_REVCOMP=$(python3 scripts/revcomp.py "{config.primer_rev}")
+    FW_REVCOMP=$(python3 scripts/revcomp.py "{config.primer_fwd}")
+    if [ -z "$RV_REVCOMP" ] || [ -z "$FW_REVCOMP" ]; then
+        echo "ERROR: revcomp produced an empty primer" >&2
+        exit 1
+    fi
     cutadapt --cores {threads} --minimum-length 1 -O {config.cutadapt_min_overlap} -e {config.cutadapt_max_error_rate} -a "$RV_REVCOMP" -A "$FW_REVCOMP" -o {output[0]} -p {output[1]} work/cutadapt/{sample}.basic_1.fastq.gz work/cutadapt/{sample}.basic_2.fastq.gz >> {output[2]}
 else
     mv work/cutadapt/{sample}.basic_1.fastq.gz {output[0]}
     mv work/cutadapt/{sample}.basic_2.fastq.gz {output[1]}
 fi
-"""
+[ -s {output[0]} ] && [ -s {output[1]} ] && [ -f {output[2]} ] || { echo "ERROR: cutadapt outputs missing/empty" >&2; exit 1; }
+'''
 tags = ["trimming"]
 
 [rules.environment]
@@ -389,11 +408,21 @@ memory = "3G"
 # ------------------------------------------------------------------
 [[rules]]
 name = "trunclen_fw"
-description = "Find truncation length for forward reads"
-when = "!config.illumina_pe_readthrough"
+description = "Find truncation length for forward reads (0 under illumina_pe_readthrough)"
 input = ["intermediates/dada2/QC/FW_qual_stats.tsv"]
 output = ["intermediates/dada2/trunclenf.txt"]
-shell = "python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > {output[0]}"
+shell = '''
+set -euo pipefail
+mkdir -p work/trunclen_fw intermediates/dada2
+rm -f {output[0]} work/trunclen_fw/trunclenf.txt
+if [ "{config.illumina_pe_readthrough}" = "true" ]; then
+    echo 0 > work/trunclen_fw/trunclenf.txt
+else
+    python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > work/trunclen_fw/trunclenf.txt
+fi
+[ -s work/trunclen_fw/trunclenf.txt ] || { echo "ERROR: trunclen output missing/empty" >&2; exit 1; }
+mv work/trunclen_fw/trunclenf.txt {output[0]}
+'''
 tags = ["dada2"]
 
 [rules.environment]
@@ -405,11 +434,21 @@ memory = "1G"
 
 [[rules]]
 name = "trunclen_rv"
-description = "Find truncation length for reverse reads"
-when = "!config.illumina_pe_readthrough"
+description = "Find truncation length for reverse reads (0 under illumina_pe_readthrough)"
 input = ["intermediates/dada2/QC/RV_qual_stats.tsv"]
 output = ["intermediates/dada2/trunclenr.txt"]
-shell = "python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > {output[0]}"
+shell = '''
+set -euo pipefail
+mkdir -p work/trunclen_rv intermediates/dada2
+rm -f {output[0]} work/trunclen_rv/trunclenr.txt
+if [ "{config.illumina_pe_readthrough}" = "true" ]; then
+    echo 0 > work/trunclen_rv/trunclenr.txt
+else
+    python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > work/trunclen_rv/trunclenr.txt
+fi
+[ -s work/trunclen_rv/trunclenr.txt ] || { echo "ERROR: trunclen output missing/empty" >&2; exit 1; }
+mv work/trunclen_rv/trunclenr.txt {output[0]}
+'''
 tags = ["dada2"]
 
 [rules.environment]
@@ -442,14 +481,20 @@ output = [
     "results/dada2/args/{sample}.filterAndTrim.args.txt",
 ]
 shell = '''
-TRUNCLENF=$(cat intermediates/dada2/trunclenf.txt)
-TRUNCLENR=$(cat intermediates/dada2/trunclenr.txt)
+set -euo pipefail
+rm -f {output[0]} {output[1]} {output[2]} {output[3]}
+TRUNCLENF=$(cat {input[2]})
+TRUNCLENR=$(cat {input[3]})
 # illumina_pe_readthrough: no quality-based truncation (upstream sets
-# trunclenf/trunclenr to 0 and skips TRUNCLEN entirely)
+# trunclenf/trunclenr to 0 and skips TRUNCLEN entirely; the trunclen
+# rules emit 0 placeholders so the declared inputs always exist).
 if [ "{config.illumina_pe_readthrough}" = "true" ]; then
     TRUNCLENF=0
     TRUNCLENR=0
 fi
+case "$TRUNCLENF$TRUNCLENR" in
+    ''|*[!0-9]*) echo "ERROR: non-numeric trunclen value(s): '$TRUNCLENF' '$TRUNCLENR'" >&2; exit 1 ;;
+esac
 Rscript scripts/dada2_filter_and_trim.R {input[0]} {output[0]} {input[1]} {output[1]} "$TRUNCLENF" "$TRUNCLENR" {threads} {output[2]} {output[3]} {config.quality_type} {config.truncq} {config.min_len} {config.max_len} {config.max_ee}
 '''
 tags = ["dada2", "filtering"]
@@ -548,6 +593,11 @@ memory = "6G"
 # ------------------------------------------------------------------
 # R14  DADA2_DENOISING  (process_high 10 cpus / 20G + process_long
 #      48h + error_retry -> retries = 3)
+#      Explicit declared current-sample FASTQs (no directory glob), so
+#      stale files in intermediates/dada2 cannot contaminate the ASV
+#      table; mergepairs_strategy = merge | concatenate | consensus
+#      (consensus = upstream merge + justConcatenate reconciliation over
+#      the mergepairs_consensus_* params); seed applied via set.seed().
 # ------------------------------------------------------------------
 [[rules]]
 name = "dada2_denoising"
@@ -570,7 +620,11 @@ output = [
     "results/dada2/args/mergePairs.args.txt",
 ]
 retries = 3
-shell = "Rscript scripts/dada2_denoise.R {config.run_id} intermediates/dada2 results/dada2/log results/dada2/args {input[0]} {input[1]} {config.seed} {config.quality_type} {threads} {config.mergepairs_strategy} {config.sample_inference} intermediates/dada2/*_1.filt.fastq.gz"
+shell = '''
+set -euo pipefail
+rm -f {output[0]} {output[1]} {output[2]} {output[3]} {output[4]} {output[5]} {output[6]}
+Rscript scripts/dada2_denoise.R {config.run_id} intermediates/dada2 results/dada2/log results/dada2/args {input[0]} {input[1]} {config.seed} {config.quality_type} {threads} {config.mergepairs_strategy} {config.sample_inference} {config.mergepairs_consensus_match} {config.mergepairs_consensus_mismatch} {config.mergepairs_consensus_gap} {config.mergepairs_consensus_minoverlap} {config.mergepairs_consensus_maxmismatch} {config.mergepairs_consensus_percentile_cutoff} {input}
+'''
 tags = ["dada2", "denoising"]
 
 [rules.environment]
@@ -1032,6 +1086,10 @@ time_limit = "24h"
 
 # ------------------------------------------------------------------
 # R26-R31  QIIME2 import + taxa barplot  (process_low, qiime2:2026.4)
+#          All QIIME2/SIDLE shells below run under set -euo pipefail with
+#          explicit work/cache/result directories, stale-output cleanup,
+#          fail-closed output checks and an EXIT cleanup trap; scattered
+#          SIDLE rules use per-region scratch dirs.
 #          Minimal QIIME2 slice needed for the upstream default-path
 #          barplot; in this port run_qiime2 gates all four (default
 #          false, so QIIME2 is off the port's default execution path).
@@ -1045,11 +1103,28 @@ when = "!config.skip_qiime && config.run_qiime2 && config.cut_its == \"none\" &&
 input = ["results/dada2/DADA2_table.tsv"]
 output = ["intermediates/qiime2/table.qza"]
 shell = '''
-export MPLCONFIGDIR="work/qiime2_inasv/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_inasv/numbacache"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_inasv
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_inasv/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_inasv/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_inasv/numbacache"
+mkdir -p work/qiime2_inasv/xdgconfig work/qiime2_inasv/mplconfigdir work/qiime2_inasv/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 sed '/^# Constructed from biom file/d' {input[0]} > work/qiime2_inasv/biom-table.txt
 biom convert -i work/qiime2_inasv/biom-table.txt -o work/qiime2_inasv/table.biom --table-type="OTU table" --to-hdf5
 qiime tools import --input-path work/qiime2_inasv/table.biom --type 'FeatureTable[Frequency]' --input-format BIOMV210Format --output-path {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2"]
 
@@ -1067,9 +1142,26 @@ when = "!config.skip_qiime && config.run_qiime2 && config.cut_its == \"none\""
 input = ["results/dada2/ASV_seqs.fasta"]
 output = ["intermediates/qiime2/rep-seqs.qza"]
 shell = '''
-export MPLCONFIGDIR="work/qiime2_inseq/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_inseq/numbacache"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_inseq
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_inseq/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_inseq/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_inseq/numbacache"
+mkdir -p work/qiime2_inseq/xdgconfig work/qiime2_inseq/mplconfigdir work/qiime2_inseq/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 qiime tools import --input-path {input[0]} --type 'FeatureData[Sequence]' --output-path {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2"]
 
@@ -1091,11 +1183,28 @@ when = "!config.skip_qiime && config.run_qiime2 && config.cut_its != \"none\""
 input = ["intermediates/dada2/ASV_table.len.tsv"]
 output = ["intermediates/qiime2/table.qza"]
 shell = '''
-export MPLCONFIGDIR="work/qiime2_inasv_its/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_inasv_its/numbacache"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_inasv_its
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_inasv_its/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_inasv_its/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_inasv_its/numbacache"
+mkdir -p work/qiime2_inasv_its/xdgconfig work/qiime2_inasv_its/mplconfigdir work/qiime2_inasv_its/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 sed '/^# Constructed from biom file/d' {input[0]} > work/qiime2_inasv_its/biom-table.txt
 biom convert -i work/qiime2_inasv_its/biom-table.txt -o work/qiime2_inasv_its/table.biom --table-type="OTU table" --to-hdf5
 qiime tools import --input-path work/qiime2_inasv_its/table.biom --type 'FeatureTable[Frequency]' --input-format BIOMV210Format --output-path {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "its"]
 
@@ -1113,9 +1222,26 @@ when = "!config.skip_qiime && config.run_qiime2 && config.cut_its != \"none\""
 input = ["intermediates/dada2/ASV_ITS_seqs.len.fasta"]
 output = ["intermediates/qiime2/rep-seqs.qza"]
 shell = '''
-export MPLCONFIGDIR="work/qiime2_inseq_its/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_inseq_its/numbacache"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_inseq_its
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_inseq_its/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_inseq_its/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_inseq_its/numbacache"
+mkdir -p work/qiime2_inseq_its/xdgconfig work/qiime2_inseq_its/mplconfigdir work/qiime2_inseq_its/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 qiime tools import --input-path {input[0]} --type 'FeatureData[Sequence]' --output-path {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "its"]
 
@@ -1133,11 +1259,28 @@ when = "!config.skip_qiime && !config.skip_taxonomy && !config.skip_dada_taxonom
 input = ["results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
-export MPLCONFIGDIR="work/qiime2_intax/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_intax/numbacache"
-mkdir -p work/qiime2_intax
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_intax
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_intax/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_intax/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_intax/numbacache"
+mkdir -p work/qiime2_intax/xdgconfig work/qiime2_intax/mplconfigdir work/qiime2_intax/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 Rscript scripts/parse_dada2_taxonomy.r {input[0]} work/qiime2_intax/tax.tsv
+[ -s work/qiime2_intax/tax.tsv ] || { echo "ERROR: parsed taxonomy table is empty" >&2; exit 1; }
 qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTaxonomyFormat --input-path work/qiime2_intax/tax.tsv --output-path {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2"]
 
@@ -1161,11 +1304,28 @@ when = "config.pplace_tree != \"\" && config.pplace_taxonomy != \"\" && config.r
 input = ["results/pplace/{config.pplace_name}.taxonomy.tsv"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
-export MPLCONFIGDIR="work/qiime2_intax_pplace/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_intax_pplace/numbacache"
-mkdir -p work/qiime2_intax_pplace
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_intax_pplace
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_intax_pplace/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_intax_pplace/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_intax_pplace/numbacache"
+mkdir -p work/qiime2_intax_pplace/xdgconfig work/qiime2_intax_pplace/mplconfigdir work/qiime2_intax_pplace/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 Rscript scripts/parse_dada2_taxonomy.r {input[0]} work/qiime2_intax_pplace/tax.tsv
+[ -s work/qiime2_intax_pplace/tax.tsv ] || { echo "ERROR: parsed taxonomy table is empty" >&2; exit 1; }
 qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTaxonomyFormat --input-path work/qiime2_intax_pplace/tax.tsv --output-path {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2"]
 
@@ -1183,11 +1343,28 @@ when = "config.sintax_ref_tax_custom != \"\" && config.run_qiime2 && !config.ski
 input = ["results/sintax/ASV_tax.sintax_format.tsv"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
-export MPLCONFIGDIR="work/qiime2_intax_sintax/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_intax_sintax/numbacache"
-mkdir -p work/qiime2_intax_sintax
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_intax_sintax
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_intax_sintax/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_intax_sintax/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_intax_sintax/numbacache"
+mkdir -p work/qiime2_intax_sintax/xdgconfig work/qiime2_intax_sintax/mplconfigdir work/qiime2_intax_sintax/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 Rscript scripts/parse_dada2_taxonomy.r {input[0]} work/qiime2_intax_sintax/tax.tsv
+[ -s work/qiime2_intax_sintax/tax.tsv ] || { echo "ERROR: parsed taxonomy table is empty" >&2; exit 1; }
 qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTaxonomyFormat --input-path work/qiime2_intax_sintax/tax.tsv --output-path {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2"]
 
@@ -1205,14 +1382,31 @@ when = "config.kraken2_ref_tax_custom != \"\" && config.run_qiime2 && !config.sk
 input = ["results/kraken2/ASV_tax.kraken2.into-qiime2.tsv"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
-export MPLCONFIGDIR="work/qiime2_intax_kraken2/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_intax_kraken2/numbacache"
-mkdir -p work/qiime2_intax_kraken2
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_intax_kraken2
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_intax_kraken2/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_intax_kraken2/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_intax_kraken2/numbacache"
+mkdir -p work/qiime2_intax_kraken2/xdgconfig work/qiime2_intax_kraken2/mplconfigdir work/qiime2_intax_kraken2/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 # upstream QIIME2_INTAX passes an empty script for kraken2: cp passthrough
 # (the converter TSV keeps its header row; imported as headerless, the
 # quirk upstream also carries)
 cp {input[0]} work/qiime2_intax_kraken2/tax.tsv
+[ -s work/qiime2_intax_kraken2/tax.tsv ] || { echo "ERROR: kraken2 taxonomy input is empty" >&2; exit 1; }
 qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTaxonomyFormat --input-path work/qiime2_intax_kraken2/tax.tsv --output-path {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2"]
 
@@ -1230,11 +1424,28 @@ when = "config.vsearch_lca_ref_tax_custom != \"\" && config.run_qiime2 && !confi
 input = ["results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
-export MPLCONFIGDIR="work/qiime2_intax_vsearch_lca/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_intax_vsearch_lca/numbacache"
-mkdir -p work/qiime2_intax_vsearch_lca
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_intax_vsearch_lca
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_intax_vsearch_lca/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_intax_vsearch_lca/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_intax_vsearch_lca/numbacache"
+mkdir -p work/qiime2_intax_vsearch_lca/xdgconfig work/qiime2_intax_vsearch_lca/mplconfigdir work/qiime2_intax_vsearch_lca/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 Rscript scripts/parse_dada2_taxonomy.r {input[0]} work/qiime2_intax_vsearch_lca/tax.tsv
+[ -s work/qiime2_intax_vsearch_lca/tax.tsv ] || { echo "ERROR: parsed taxonomy table is empty" >&2; exit 1; }
 qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTaxonomyFormat --input-path work/qiime2_intax_vsearch_lca/tax.tsv --output-path {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2"]
 
@@ -1252,14 +1463,31 @@ when = "!config.skip_qiime && !config.skip_taxonomy && (!config.skip_dada_taxono
 input = ["{config.metadata_file}", "intermediates/qiime2/table.qza", "intermediates/qiime2/taxonomy.qza"]
 output = [
     "results/qiime2/barplot/index.html",
-    "results/qiime2/barplot/barplot.html",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_barplot/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_barplot/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_barplot/numbacache"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_barplot
+rm -rf results/qiime2/barplot
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_barplot/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_barplot/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_barplot/numbacache"
+mkdir -p work/qiime2_barplot/xdgconfig work/qiime2_barplot/mplconfigdir work/qiime2_barplot/numbacache results/qiime2/barplot
+for f in {output}; do rm -rf "$ROOT/$f"; done
 qiime taxa barplot --i-table {input[1]} --i-taxonomy {input[2]} --m-metadata-file {input[0]} --o-visualization work/qiime2_barplot/taxa-bar-plots.qzv --verbose
+[ -s work/qiime2_barplot/taxa-bar-plots.qzv ] || { echo "ERROR: taxa barplot visualization missing/empty" >&2; exit 1; }
 qiime tools export --input-path work/qiime2_barplot/taxa-bar-plots.qzv --output-path results/qiime2/barplot
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "visualization"]
 
@@ -1294,16 +1522,27 @@ memory = "3G"
 [[rules]]
 name = "qiime2_metadata_categories"
 description = "Select metadata categories for QIIME2 diversity and ANCOM"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && (config.ancom || config.ancombc || config.ancombc2 || !config.skip_diversity_indices)"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && (config.ancom || config.ancombc || config.ancombc2 || !config.skip_diversity_indices)"
 input = ["{config.metadata_file}"]
 output = [
     "intermediates/qiime2/categories_all.txt",
     "intermediates/qiime2/categories_pairwise.txt",
 ]
 shell = '''
-mkdir -p intermediates/qiime2
-Rscript scripts/metadata_all.r {input[0]} > {output[0]}
-Rscript scripts/metadata_pairwise.r {input[0]} > {output[1]}
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_metadata_categories
+mkdir -p work/qiime2_metadata_categories intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
+Rscript scripts/metadata_all.r {input[0]} > work/qiime2_metadata_categories/categories_all.txt
+Rscript scripts/metadata_pairwise.r {input[0]} > work/qiime2_metadata_categories/categories_pairwise.txt
+mv work/qiime2_metadata_categories/categories_all.txt {output[0]}
+mv work/qiime2_metadata_categories/categories_pairwise.txt {output[1]}
+for f in {output}; do [ -f "$ROOT/$f" ] || { echo "ERROR: missing output: $f" >&2; exit 1; }; done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "metadata"]
 
@@ -1322,21 +1561,42 @@ memory = "1G"
 [[rules]]
 name = "qiime2_diversity_tree"
 description = "Build rooted phylogenetic tree from representative sequences"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && (!config.skip_alpha_rarefaction || !config.skip_diversity_indices) && config.pplace_tree == \"\" && config.sidle_ref_tree_custom == \"\""
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && (!config.skip_alpha_rarefaction || !config.skip_diversity_indices) && config.pplace_tree == \"\" && config.sidle_ref_tree_custom == \"\""
 input = ["intermediates/qiime2/rep-seqs.qza"]
 output = [
     "intermediates/qiime2/rooted-tree.qza",
     "results/qiime2/phylogenetic_tree/tree.nwk",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_diversity_tree/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_diversity_tree/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_diversity_tree/numbacache"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_diversity_tree
+rm -rf results/qiime2/phylogenetic_tree
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_diversity_tree/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_diversity_tree/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_diversity_tree/numbacache"
+mkdir -p work/qiime2_diversity_tree/xdgconfig work/qiime2_diversity_tree/mplconfigdir work/qiime2_diversity_tree/numbacache intermediates/qiime2 results/qiime2/phylogenetic_tree
+for f in {output}; do rm -rf "$ROOT/$f"; done
 qiime alignment mafft --i-sequences {input[0]} --o-alignment work/qiime2_diversity_tree/aligned-rep-seqs.qza --p-n-threads {threads}
+[ -s work/qiime2_diversity_tree/aligned-rep-seqs.qza ] || { echo "ERROR: mafft alignment missing/empty" >&2; exit 1; }
 qiime alignment mask --i-alignment work/qiime2_diversity_tree/aligned-rep-seqs.qza --o-masked-alignment work/qiime2_diversity_tree/masked-aligned-rep-seqs.qza
+[ -s work/qiime2_diversity_tree/masked-aligned-rep-seqs.qza ] || { echo "ERROR: masked alignment missing/empty" >&2; exit 1; }
 qiime phylogeny fasttree --i-alignment work/qiime2_diversity_tree/masked-aligned-rep-seqs.qza --p-n-threads {threads} --o-tree work/qiime2_diversity_tree/unrooted-tree.qza
+[ -s work/qiime2_diversity_tree/unrooted-tree.qza ] || { echo "ERROR: fasttree output missing/empty" >&2; exit 1; }
 qiime phylogeny midpoint-root --i-tree work/qiime2_diversity_tree/unrooted-tree.qza --o-rooted-tree {output[0]}
+[ -s {output[0]} ] || { echo "ERROR: rooted tree missing/empty" >&2; exit 1; }
 qiime tools export --input-path {output[0]} --output-path results/qiime2/phylogenetic_tree
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "diversity"]
 
@@ -1359,10 +1619,26 @@ when = "config.pplace_tree != \"\" && config.run_qiime2 && !config.skip_qiime &&
 input = ["intermediates/pplace/grafted.newick"]
 output = ["intermediates/qiime2/rooted-tree.qza"]
 shell = '''
-export MPLCONFIGDIR="work/qiime2_intree_pplace/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_intree_pplace/numbacache"
-mkdir -p work/qiime2_intree_pplace
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_intree_pplace
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_intree_pplace/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_intree_pplace/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_intree_pplace/numbacache"
+mkdir -p work/qiime2_intree_pplace/xdgconfig work/qiime2_intree_pplace/mplconfigdir work/qiime2_intree_pplace/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 qiime tools import --type 'Phylogeny[Rooted]' --input-path {input[0]} --output-path {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "diversity"]
 
@@ -1379,7 +1655,7 @@ memory = "3G"
 [[rules]]
 name = "qiime2_alphararefaction"
 description = "QIIME2 alpha-rarefaction curves"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_alpha_rarefaction"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_alpha_rarefaction"
 input = [
     "{config.metadata_file}",
     "intermediates/qiime2/table.qza",
@@ -1394,14 +1670,33 @@ output = [
     "results/qiime2/alpha-rarefaction/alpha-rarefaction-faith-pd.tsv",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_alphararefaction/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_alphararefaction/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_alphararefaction/numbacache"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_alphararefaction
+rm -rf results/qiime2/alpha-rarefaction
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_alphararefaction/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_alphararefaction/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_alphararefaction/numbacache"
+mkdir -p work/qiime2_alphararefaction/xdgconfig work/qiime2_alphararefaction/mplconfigdir work/qiime2_alphararefaction/numbacache results/qiime2/alpha-rarefaction
+for f in {output}; do rm -rf "$ROOT/$f"; done
 maxdepth=$(python3 scripts/count_table_minmax_reads.py {input[3]} maximum)
+case "$maxdepth" in ''|*[!0-9]*) echo "ERROR: non-numeric alpha-rarefaction max depth: '$maxdepth'" >&2; exit 1 ;; esac
 if [ "$maxdepth" -gt 75000 ]; then maxdepth=75000; fi
 if [ "$maxdepth" -gt 5000 ]; then maxsteps=250; else maxsteps=$((maxdepth/20)); fi
-qiime diversity alpha-rarefaction --i-table {input[1]} --i-phylogeny {input[2]} --p-max-depth $maxdepth --m-metadata-file {input[0]} --p-steps $maxsteps --p-iterations 10 --o-visualization work/qiime2_alphararefaction/alpha-rarefaction.qzv
+qiime diversity alpha-rarefaction --i-table {input[1]} --i-phylogeny {input[2]} --p-max-depth "$maxdepth" --m-metadata-file {input[0]} --p-steps "$maxsteps" --p-iterations 10 --o-visualization work/qiime2_alphararefaction/alpha-rarefaction.qzv
+[ -s work/qiime2_alphararefaction/alpha-rarefaction.qzv ] || { echo "ERROR: alpha-rarefaction qzv missing/empty" >&2; exit 1; }
 qiime tools export --input-path work/qiime2_alphararefaction/alpha-rarefaction.qzv --output-path results/qiime2/alpha-rarefaction
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "diversity"]
 
@@ -1419,7 +1714,7 @@ memory = "3G"
 [[rules]]
 name = "qiime2_diversity_core"
 description = "QIIME2 core-metrics-phylogenetic diversity indices"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_diversity_indices"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_diversity_indices"
 input = [
     "{config.metadata_file}",
     "intermediates/qiime2/table.qza",
@@ -1445,24 +1740,47 @@ output = [
     "results/qiime2/diversity/beta_diversity/weighted_unifrac_distance_matrix.tsv",
 ]
 shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_diversity_core
+rm -rf intermediates/qiime2/diversity_core
+rm -rf results/qiime2/diversity/beta_diversity/bray_curtis_distance_matrix.tsv
+rm -rf results/qiime2/diversity/beta_diversity/jaccard_distance_matrix.tsv
+rm -rf results/qiime2/diversity/beta_diversity/unweighted_unifrac_distance_matrix.tsv
+rm -rf results/qiime2/diversity/beta_diversity/weighted_unifrac_distance_matrix.tsv
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_diversity_core/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_diversity_core/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_diversity_core/numbacache"
+mkdir -p work/qiime2_diversity_core/xdgconfig work/qiime2_diversity_core/mplconfigdir work/qiime2_diversity_core/numbacache intermediates/qiime2/diversity_core results/qiime2/diversity/beta_diversity
+for f in {output}; do rm -rf "$ROOT/$f"; done
 # FIX: detecting a viable GPU on your system, but the GPU is unavailable
 # for compute, causing UniFrac to fail (upstream comment).
 export UNIFRAC_USE_GPU=N
-export XDG_CONFIG_HOME="work/qiime2_diversity_core/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_diversity_core/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_diversity_core/numbacache"
-mkdir -p work/qiime2_diversity_core intermediates/qiime2/diversity_core results/qiime2/diversity/beta_diversity
 mindepth=$(python3 scripts/count_table_minmax_reads.py {input[3]} minimum)
+case "$mindepth" in ''|*[!0-9]*) echo "ERROR: non-numeric core-metrics minimum depth: '$mindepth'" >&2; exit 1 ;; esac
 if [ "$mindepth" -lt {config.diversity_rarefaction_depth} ]; then mindepth={config.diversity_rarefaction_depth}; fi
-qiime diversity core-metrics-phylogenetic --m-metadata-file {input[0]} --i-phylogeny {input[2]} --i-table {input[1]} --p-sampling-depth $mindepth --output-dir work/qiime2_diversity_core/diversity_core --p-n-jobs-or-threads {threads} --verbose
+qiime diversity core-metrics-phylogenetic --m-metadata-file {input[0]} --i-phylogeny {input[2]} --i-table {input[1]} --p-sampling-depth "$mindepth" --output-dir work/qiime2_diversity_core/diversity_core --p-n-jobs-or-threads {threads} --verbose
 for f in bray_curtis_distance_matrix jaccard_distance_matrix unweighted_unifrac_distance_matrix weighted_unifrac_distance_matrix bray_curtis_pcoa_results jaccard_pcoa_results unweighted_unifrac_pcoa_results weighted_unifrac_pcoa_results faith_pd_vector observed_features_vector shannon_vector evenness_vector; do
+    [ -s work/qiime2_diversity_core/diversity_core/$f.qza ] || { echo "ERROR: core-metrics output missing/empty: $f.qza" >&2; exit 1; }
     mv work/qiime2_diversity_core/diversity_core/$f.qza intermediates/qiime2/diversity_core/$f.qza
 done
 for d in bray_curtis_distance_matrix jaccard_distance_matrix unweighted_unifrac_distance_matrix weighted_unifrac_distance_matrix; do
-    qiime tools export --input-path intermediates/qiime2/diversity_core/$d.qza --output-path work/qiime2_diversity_core/matrix
-    mv work/qiime2_diversity_core/matrix/distance-matrix.tsv results/qiime2/diversity/beta_diversity/$d.tsv
     rm -rf work/qiime2_diversity_core/matrix
+    qiime tools export --input-path intermediates/qiime2/diversity_core/$d.qza --output-path work/qiime2_diversity_core/matrix
+    [ -s work/qiime2_diversity_core/matrix/distance-matrix.tsv ] || { echo "ERROR: exported distance matrix missing/empty: $d" >&2; exit 1; }
+    mv work/qiime2_diversity_core/matrix/distance-matrix.tsv results/qiime2/diversity/beta_diversity/$d.tsv
 done
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "diversity"]
 
@@ -1478,7 +1796,7 @@ memory = "6G"
 [[rules]]
 name = "qiime2_diversity_alpha"
 description = "QIIME2 alpha diversity group significance tests"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_diversity_indices"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_diversity_indices"
 input = [
     "{config.metadata_file}",
     "intermediates/qiime2/diversity_core/faith_pd_vector.qza",
@@ -1493,13 +1811,33 @@ output = [
     "results/qiime2/diversity/alpha_diversity/evenness_vector/index.html",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_diversity_alpha/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_diversity_alpha/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_diversity_alpha/numbacache"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_diversity_alpha
+rm -rf results/qiime2/diversity/alpha_diversity
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_diversity_alpha/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_diversity_alpha/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_diversity_alpha/numbacache"
+mkdir -p work/qiime2_diversity_alpha/xdgconfig work/qiime2_diversity_alpha/mplconfigdir work/qiime2_diversity_alpha/numbacache results/qiime2/diversity/alpha_diversity
+for f in {output}; do rm -rf "$ROOT/$f"; done
 for vec in faith_pd_vector observed_features_vector shannon_vector evenness_vector; do
     qiime diversity alpha-group-significance --i-alpha-diversity intermediates/qiime2/diversity_core/$vec.qza --m-metadata-file {input[0]} --o-visualization work/qiime2_diversity_alpha/$vec-vis.qzv
+    [ -s work/qiime2_diversity_alpha/$vec-vis.qzv ] || { echo "ERROR: alpha-group-significance qzv missing/empty: $vec" >&2; exit 1; }
+    rm -rf results/qiime2/diversity/alpha_diversity/$vec
+    mkdir -p results/qiime2/diversity/alpha_diversity/$vec
     qiime tools export --input-path work/qiime2_diversity_alpha/$vec-vis.qzv --output-path results/qiime2/diversity/alpha_diversity/$vec
 done
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "diversity"]
 
@@ -1516,7 +1854,7 @@ memory = "3G"
 [[rules]]
 name = "qiime2_diversity_beta"
 description = "QIIME2 beta diversity group significance tests (pairwise)"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_diversity_indices"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_diversity_indices"
 input = [
     "{config.metadata_file}",
     "intermediates/qiime2/diversity_core/bray_curtis_distance_matrix.qza",
@@ -1532,20 +1870,41 @@ output = [
     "results/qiime2/diversity/beta_diversity/weighted_unifrac_distance_matrix-group/index.html",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_diversity_beta/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_diversity_beta/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_diversity_beta/numbacache"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_diversity_beta
+rm -rf results/qiime2/diversity/beta_diversity/*_distance_matrix-*
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_diversity_beta/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_diversity_beta/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_diversity_beta/numbacache"
+mkdir -p work/qiime2_diversity_beta/xdgconfig work/qiime2_diversity_beta/mplconfigdir work/qiime2_diversity_beta/numbacache results/qiime2/diversity/beta_diversity
+for f in {output}; do rm -rf "$ROOT/$f"; done
 CATS=$(cat {input[5]})
 if [ -z "$CATS" ]; then
     echo "WARNING: no suitable metadata category found for beta-group-significance" >&2
+    PUBLISH_OK=1
     exit 0
 fi
 for dist in bray_curtis_distance_matrix jaccard_distance_matrix unweighted_unifrac_distance_matrix weighted_unifrac_distance_matrix; do
     for cat in $(echo "$CATS" | tr ',' ' '); do
         qiime diversity beta-group-significance --i-distance-matrix intermediates/qiime2/diversity_core/$dist.qza --m-metadata-file {input[0]} --m-metadata-column "$cat" --o-visualization work/qiime2_diversity_beta/$dist-$cat.qzv --p-pairwise
+        [ -s work/qiime2_diversity_beta/$dist-$cat.qzv ] || { echo "ERROR: beta-group-significance qzv missing/empty: $dist-$cat" >&2; exit 1; }
+        rm -rf results/qiime2/diversity/beta_diversity/$dist-$cat
+        mkdir -p results/qiime2/diversity/beta_diversity/$dist-$cat
         qiime tools export --input-path work/qiime2_diversity_beta/$dist-$cat.qzv --output-path results/qiime2/diversity/beta_diversity/$dist-$cat
     done
 done
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "diversity"]
 
@@ -1560,7 +1919,7 @@ memory = "3G"
 [[rules]]
 name = "qiime2_diversity_betaord"
 description = "QIIME2 emperor ordination plots for each beta diversity PCoA"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_diversity_indices"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_diversity_indices"
 input = [
     "{config.metadata_file}",
     "intermediates/qiime2/diversity_core/bray_curtis_pcoa_results.qza",
@@ -1575,13 +1934,33 @@ output = [
     "results/qiime2/diversity/beta_diversity/weighted_unifrac_pcoa_results-PCoA/index.html",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_diversity_betaord/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_diversity_betaord/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_diversity_betaord/numbacache"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_diversity_betaord
+rm -rf results/qiime2/diversity/beta_diversity/*_pcoa_results-PCoA
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_diversity_betaord/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_diversity_betaord/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_diversity_betaord/numbacache"
+mkdir -p work/qiime2_diversity_betaord/xdgconfig work/qiime2_diversity_betaord/mplconfigdir work/qiime2_diversity_betaord/numbacache results/qiime2/diversity/beta_diversity
+for f in {output}; do rm -rf "$ROOT/$f"; done
 for pcoa in bray_curtis_pcoa_results jaccard_pcoa_results unweighted_unifrac_pcoa_results weighted_unifrac_pcoa_results; do
     qiime emperor plot --i-pcoa intermediates/qiime2/diversity_core/$pcoa.qza --m-metadata-file {input[0]} --o-visualization work/qiime2_diversity_betaord/$pcoa-vis.qzv
+    [ -s work/qiime2_diversity_betaord/$pcoa-vis.qzv ] || { echo "ERROR: emperor plot qzv missing/empty: $pcoa" >&2; exit 1; }
+    rm -rf results/qiime2/diversity/beta_diversity/$pcoa-PCoA
+    mkdir -p results/qiime2/diversity/beta_diversity/$pcoa-PCoA
     qiime tools export --input-path work/qiime2_diversity_betaord/$pcoa-vis.qzv --output-path results/qiime2/diversity/beta_diversity/$pcoa-PCoA
 done
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "diversity"]
 
@@ -1598,7 +1977,7 @@ memory = "3G"
 [[rules]]
 name = "qiime2_diversity_adonis"
 description = "QIIME2 adonis PERMANOVA tests on distance matrices"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_diversity_indices && config.qiime_adonis_formula != \"\""
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_diversity_indices && config.qiime_adonis_formula != \"\""
 input = [
     "{config.metadata_file}",
     "intermediates/qiime2/diversity_core/bray_curtis_distance_matrix.qza",
@@ -1613,15 +1992,37 @@ output = [
     "results/qiime2/diversity/beta_diversity/adonis/weighted_unifrac_distance_matrix-group/index.html",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_diversity_adonis/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_diversity_adonis/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_diversity_adonis/numbacache"
-for formula in $(echo {config.qiime_adonis_formula} | tr ',' ' '); do
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_diversity_adonis
+rm -rf results/qiime2/diversity/beta_diversity/adonis
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_diversity_adonis/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_diversity_adonis/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_diversity_adonis/numbacache"
+mkdir -p work/qiime2_diversity_adonis/xdgconfig work/qiime2_diversity_adonis/mplconfigdir work/qiime2_diversity_adonis/numbacache results/qiime2/diversity/beta_diversity/adonis
+for f in {output}; do rm -rf "$ROOT/$f"; done
+formulas=$(printf '%s' "{config.qiime_adonis_formula}" | tr ',' ' ')
+[ -n "$formulas" ] || { echo "ERROR: qiime_adonis_formula is empty" >&2; exit 1; }
+for formula in $formulas; do
     for dist in bray_curtis_distance_matrix jaccard_distance_matrix unweighted_unifrac_distance_matrix weighted_unifrac_distance_matrix; do
         qiime diversity adonis --p-n-jobs 1 --i-distance-matrix intermediates/qiime2/diversity_core/$dist.qza --m-metadata-file {input[0]} --o-visualization work/qiime2_diversity_adonis/${dist}_adonis.qzv --p-formula "$formula"
+        [ -s work/qiime2_diversity_adonis/${dist}_adonis.qzv ] || { echo "ERROR: adonis qzv missing/empty: $dist-$formula" >&2; exit 1; }
+        rm -rf results/qiime2/diversity/beta_diversity/adonis/$dist-$formula
+        mkdir -p results/qiime2/diversity/beta_diversity/adonis/$dist-$formula
         qiime tools export --input-path work/qiime2_diversity_adonis/${dist}_adonis.qzv --output-path results/qiime2/diversity/beta_diversity/adonis/$dist-$formula
     done
 done
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "diversity"]
 
@@ -1638,7 +2039,7 @@ memory = "3G"
 [[rules]]
 name = "qiime2_export_absolute"
 description = "Export QIIME2 table, representative sequences and absolute abundance tables"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_abundance_tables && !config.skip_taxonomy"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_abundance_tables && !config.skip_taxonomy"
 input = [
     "intermediates/qiime2/table.qza",
     "intermediates/qiime2/rep-seqs.qza",
@@ -1657,23 +2058,42 @@ output = [
     "results/qiime2/representative_sequences/seven_number_summary.tsv",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_export_absolute/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_export_absolute/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_export_absolute/numbacache"
-mkdir -p results/qiime2/abundance_tables results/qiime2/representative_sequences
-# raw count table in biom + tsv format
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_export_absolute
+rm -rf results/qiime2/abundance_tables
+rm -rf results/qiime2/representative_sequences
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_export_absolute/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_export_absolute/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_export_absolute/numbacache"
+mkdir -p work/qiime2_export_absolute/xdgconfig work/qiime2_export_absolute/mplconfigdir work/qiime2_export_absolute/numbacache results/qiime2/abundance_tables results/qiime2/representative_sequences
+for f in {output}; do rm -rf "$ROOT/$f"; done
 qiime tools export --input-path {input[0]} --output-path work/qiime2_export_absolute/table
+[ -s work/qiime2_export_absolute/table/feature-table.biom ] || { echo "ERROR: table biom export missing/empty" >&2; exit 1; }
 biom convert -i work/qiime2_export_absolute/table/feature-table.biom -o results/qiime2/abundance_tables/feature-table.tsv --to-tsv
-# representative sequence fasta
 qiime feature-table tabulate-seqs --i-data {input[1]} --o-visualization work/qiime2_export_absolute/rep-seqs.qzv
+[ -s work/qiime2_export_absolute/rep-seqs.qzv ] || { echo "ERROR: tabulate-seqs qzv missing/empty" >&2; exit 1; }
 qiime tools export --input-path work/qiime2_export_absolute/rep-seqs.qzv --output-path results/qiime2/representative_sequences
+[ -s results/qiime2/representative_sequences/sequences.fasta ] || { echo "ERROR: exported representative sequences missing/empty" >&2; exit 1; }
 cp results/qiime2/representative_sequences/sequences.fasta results/qiime2/representative_sequences/rep-seq.fasta
-# absolute abundance tables per tax level
 for i in $(seq {config.tax_agglom_min} 1 {config.tax_agglom_max}); do
     qiime taxa collapse --i-table {input[0]} --i-taxonomy {input[2]} --p-level $i --o-collapsed-table work/qiime2_export_absolute/table-$i.qza
+    [ -s work/qiime2_export_absolute/table-$i.qza ] || { echo "ERROR: collapsed table missing/empty: level $i" >&2; exit 1; }
+    rm -rf work/qiime2_export_absolute/table-$i
     qiime tools export --input-path work/qiime2_export_absolute/table-$i.qza --output-path work/qiime2_export_absolute/table-$i
     biom convert -i work/qiime2_export_absolute/table-$i/feature-table.biom -o results/qiime2/abundance_tables/abs-abund-table-$i.tsv --to-tsv
 done
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "export"]
 
@@ -1688,17 +2108,34 @@ memory = "3G"
 [[rules]]
 name = "qiime2_export_relasv"
 description = "Export QIIME2 relative abundance table at ASV level"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_abundance_tables && !config.skip_taxonomy"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_abundance_tables && !config.skip_taxonomy"
 input = ["intermediates/qiime2/table.qza"]
 output = ["results/qiime2/rel_abundance_tables/rel-table-ASV.tsv"]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_export_relasv/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_export_relasv/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_export_relasv/numbacache"
-mkdir -p results/qiime2/rel_abundance_tables
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_export_relasv
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_export_relasv/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_export_relasv/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_export_relasv/numbacache"
+mkdir -p work/qiime2_export_relasv/xdgconfig work/qiime2_export_relasv/mplconfigdir work/qiime2_export_relasv/numbacache results/qiime2/rel_abundance_tables
+for f in {output}; do rm -rf "$ROOT/$f"; done
 qiime feature-table relative-frequency --i-table {input[0]} --o-relative-frequency-table work/qiime2_export_relasv/relative-table-ASV.qza
+[ -s work/qiime2_export_relasv/relative-table-ASV.qza ] || { echo "ERROR: relative-frequency table missing/empty" >&2; exit 1; }
+rm -rf work/qiime2_export_relasv/relative-table-ASV
 qiime tools export --input-path work/qiime2_export_relasv/relative-table-ASV.qza --output-path work/qiime2_export_relasv/relative-table-ASV
 biom convert -i work/qiime2_export_relasv/relative-table-ASV/feature-table.biom -o {output[0]} --to-tsv
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "export"]
 
@@ -1713,7 +2150,7 @@ memory = "3G"
 [[rules]]
 name = "qiime2_export_reltax"
 description = "Export QIIME2 relative abundance tables per tax level"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_abundance_tables && !config.skip_taxonomy"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_abundance_tables && !config.skip_taxonomy"
 input = ["intermediates/qiime2/table.qza", "intermediates/qiime2/taxonomy.qza"]
 output = [
     "results/qiime2/rel_abundance_tables/rel-table-2.tsv",
@@ -1723,16 +2160,34 @@ output = [
     "results/qiime2/rel_abundance_tables/rel-table-6.tsv",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_export_reltax/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_export_reltax/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_export_reltax/numbacache"
-mkdir -p results/qiime2/rel_abundance_tables
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_export_reltax
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_export_reltax/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_export_reltax/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_export_reltax/numbacache"
+mkdir -p work/qiime2_export_reltax/xdgconfig work/qiime2_export_reltax/mplconfigdir work/qiime2_export_reltax/numbacache results/qiime2/rel_abundance_tables
+for f in {output}; do rm -rf "$ROOT/$f"; done
 for i in $(seq {config.tax_agglom_min} 1 {config.tax_agglom_max}); do
     qiime taxa collapse --i-table {input[0]} --i-taxonomy {input[1]} --p-level $i --o-collapsed-table work/qiime2_export_reltax/table-$i.qza
+    [ -s work/qiime2_export_reltax/table-$i.qza ] || { echo "ERROR: collapsed table missing/empty: level $i" >&2; exit 1; }
     qiime feature-table relative-frequency --i-table work/qiime2_export_reltax/table-$i.qza --o-relative-frequency-table work/qiime2_export_reltax/relative-table-$i.qza
+    [ -s work/qiime2_export_reltax/relative-table-$i.qza ] || { echo "ERROR: relative table missing/empty: level $i" >&2; exit 1; }
+    rm -rf work/qiime2_export_reltax/relative-table-$i
     qiime tools export --input-path work/qiime2_export_reltax/relative-table-$i.qza --output-path work/qiime2_export_reltax/relative-table-$i
     biom convert -i work/qiime2_export_reltax/relative-table-$i/feature-table.biom -o results/qiime2/rel_abundance_tables/rel-table-$i.tsv --to-tsv
 done
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "export"]
 
@@ -1750,7 +2205,7 @@ memory = "3G"
 [[rules]]
 name = "qiime2_ancom"
 description = "QIIME2 ANCOM differential abundance at ASV and tax levels"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_taxonomy && config.ancom"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_taxonomy && config.ancom"
 input = [
     "{config.metadata_file}",
     "intermediates/qiime2/table.qza",
@@ -1759,41 +2214,68 @@ input = [
 ]
 output = [
     "results/qiime2/ancom/Category-group-ASV/index.html",
-    "results/qiime2/ancom/Category-group-level-2/index.html",
-    "results/qiime2/ancom/Category-group-level-3/index.html",
-    "results/qiime2/ancom/Category-group-level-4/index.html",
-    "results/qiime2/ancom/Category-group-level-5/index.html",
-    "results/qiime2/ancom/Category-group-level-6/index.html",
+    "results/qiime2/ancom/Category-group-level-2/",
+    "results/qiime2/ancom/Category-group-level-3/",
+    "results/qiime2/ancom/Category-group-level-4/",
+    "results/qiime2/ancom/Category-group-level-5/",
+    "results/qiime2/ancom/Category-group-level-6/",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_ancom/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_ancom/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_ancom/numbacache"
-mkdir -p results/qiime2/ancom
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_ancom
+rm -rf results/qiime2/ancom
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_ancom/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_ancom/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_ancom/numbacache"
+mkdir -p work/qiime2_ancom/xdgconfig work/qiime2_ancom/mplconfigdir work/qiime2_ancom/numbacache results/qiime2/ancom
+for f in {output}; do rm -rf "$ROOT/$f"; done
 CATS=$(cat {input[3]})
 if [ -z "$CATS" ]; then
     echo "WARNING: no suitable metadata category found for ANCOM" >&2
+    PUBLISH_OK=1
     exit 0
 fi
 for cat in $(echo "$CATS" | tr ',' ' '); do
     qiime feature-table filter-samples --i-table {input[1]} --m-metadata-file {input[0]} --p-where "${cat}<>''" --o-filtered-table work/qiime2_ancom/${cat}.qza
+    [ -s work/qiime2_ancom/${cat}.qza ] || { echo "ERROR: filtered table missing/empty: $cat" >&2; exit 1; }
     qiime composition add-pseudocount --i-table work/qiime2_ancom/${cat}.qza --o-composition-table work/qiime2_ancom/comp-${cat}.qza
-    qiime composition ancom --i-table work/qiime2_ancom/comp-${cat}.qza --m-metadata-file {input[0]} --m-metadata-column $cat --o-visualization work/qiime2_ancom/comp-${cat}.qzv
+    qiime composition ancom --i-table work/qiime2_ancom/comp-${cat}.qza --m-metadata-file {input[0]} --m-metadata-column "$cat" --o-visualization work/qiime2_ancom/comp-${cat}.qzv
+    [ -s work/qiime2_ancom/comp-${cat}.qzv ] || { echo "ERROR: ANCOM qzv missing/empty: $cat" >&2; exit 1; }
+    rm -rf results/qiime2/ancom/Category-${cat}-ASV
+    mkdir -p results/qiime2/ancom/Category-${cat}-ASV
     qiime tools export --input-path work/qiime2_ancom/comp-${cat}.qzv --output-path results/qiime2/ancom/Category-${cat}-ASV
     for lvl in $(seq {config.tax_agglom_min} 1 {config.tax_agglom_max}); do
         qiime taxa collapse --i-table work/qiime2_ancom/${cat}.qza --i-taxonomy {input[2]} --p-level $lvl --o-collapsed-table work/qiime2_ancom/lvl${lvl}-${cat}.qza
+        [ -s work/qiime2_ancom/lvl${lvl}-${cat}.qza ] || { echo "ERROR: level $lvl collapsed table missing/empty: $cat" >&2; exit 1; }
+        rm -rf work/qiime2_ancom/exported
         qiime tools export --input-path work/qiime2_ancom/lvl${lvl}-${cat}.qza --output-path work/qiime2_ancom/exported
         biom convert -i work/qiime2_ancom/exported/feature-table.biom -o work/qiime2_ancom/${cat}-level-${lvl}.feature-table.tsv --to-tsv
-        rm -rf work/qiime2_ancom/exported
-        if [ $(grep -v '^#' -c work/qiime2_ancom/${cat}-level-${lvl}.feature-table.tsv) -lt 2 ]; then
-            echo "Summing your data at taxonomic level $lvl produced less than two rows (taxa), ANCOM can't proceed -- did you specify a bad reference taxonomy?" > results/qiime2/ancom/Category-${cat}-level-${lvl}.WARNING.txt
+        nrows=$(awk '!/^#/ {n++} END {print n+0}' work/qiime2_ancom/${cat}-level-${lvl}.feature-table.tsv)
+        if [ "$nrows" -lt 2 ]; then
+            mkdir -p results/qiime2/ancom/Category-${cat}-level-${lvl}
+            echo "Summing your data at taxonomic level $lvl produced less than two rows (taxa), ANCOM can't proceed -- did you specify a bad reference taxonomy?" > results/qiime2/ancom/Category-${cat}-level-${lvl}/WARNING.txt
         else
             qiime composition add-pseudocount --i-table work/qiime2_ancom/lvl${lvl}-${cat}.qza --o-composition-table work/qiime2_ancom/comp-lvl${lvl}-${cat}.qza
-            qiime composition ancom --i-table work/qiime2_ancom/comp-lvl${lvl}-${cat}.qza --m-metadata-file {input[0]} --m-metadata-column $cat --o-visualization work/qiime2_ancom/comp-lvl${lvl}-${cat}.qzv
+            qiime composition ancom --i-table work/qiime2_ancom/comp-lvl${lvl}-${cat}.qza --m-metadata-file {input[0]} --m-metadata-column "$cat" --o-visualization work/qiime2_ancom/comp-lvl${lvl}-${cat}.qzv
+            [ -s work/qiime2_ancom/comp-lvl${lvl}-${cat}.qzv ] || { echo "ERROR: ANCOM qzv missing/empty: $cat level $lvl" >&2; exit 1; }
+            rm -rf results/qiime2/ancom/Category-${cat}-level-${lvl}
+            mkdir -p results/qiime2/ancom/Category-${cat}-level-${lvl}
             qiime tools export --input-path work/qiime2_ancom/comp-lvl${lvl}-${cat}.qzv --output-path results/qiime2/ancom/Category-${cat}-level-${lvl}
         fi
     done
 done
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "differential-abundance"]
 
@@ -1811,7 +2293,7 @@ time_limit = "24h"
 [[rules]]
 name = "qiime2_ancombc"
 description = "QIIME2 ANCOM-BC differential abundance at ASV and tax levels"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_taxonomy && (config.ancombc || config.ancombc_formula != \"\")"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_taxonomy && (config.ancombc || config.ancombc_formula != \"\")"
 input = [
     "{config.metadata_file}",
     "intermediates/qiime2/table.qza",
@@ -1821,57 +2303,84 @@ input = [
 output = [
     "results/qiime2/ancombc/differentials/Category-group-ASV/index.html",
     "results/qiime2/ancombc/da_barplot/Category-group-ASV/index.html",
-    "results/qiime2/ancombc/differentials/Category-group-level-2/index.html",
-    "results/qiime2/ancombc/differentials/Category-group-level-3/index.html",
-    "results/qiime2/ancombc/differentials/Category-group-level-4/index.html",
-    "results/qiime2/ancombc/differentials/Category-group-level-5/index.html",
-    "results/qiime2/ancombc/differentials/Category-group-level-6/index.html",
-    "results/qiime2/ancombc/da_barplot/Category-group-level-2/index.html",
-    "results/qiime2/ancombc/da_barplot/Category-group-level-3/index.html",
-    "results/qiime2/ancombc/da_barplot/Category-group-level-4/index.html",
-    "results/qiime2/ancombc/da_barplot/Category-group-level-5/index.html",
-    "results/qiime2/ancombc/da_barplot/Category-group-level-6/index.html",
+    "results/qiime2/ancombc/differentials/Category-group-level-2/",
+    "results/qiime2/ancombc/differentials/Category-group-level-3/",
+    "results/qiime2/ancombc/differentials/Category-group-level-4/",
+    "results/qiime2/ancombc/differentials/Category-group-level-5/",
+    "results/qiime2/ancombc/differentials/Category-group-level-6/",
+    "results/qiime2/ancombc/da_barplot/Category-group-level-2/",
+    "results/qiime2/ancombc/da_barplot/Category-group-level-3/",
+    "results/qiime2/ancombc/da_barplot/Category-group-level-4/",
+    "results/qiime2/ancombc/da_barplot/Category-group-level-5/",
+    "results/qiime2/ancombc/da_barplot/Category-group-level-6/",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_ancombc/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_ancombc/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_ancombc/numbacache"
-mkdir -p results/qiime2/ancombc
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_ancombc
+rm -rf results/qiime2/ancombc
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_ancombc/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_ancombc/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_ancombc/numbacache"
+mkdir -p work/qiime2_ancombc/xdgconfig work/qiime2_ancombc/mplconfigdir work/qiime2_ancombc/numbacache results/qiime2/ancombc/differentials results/qiime2/ancombc/da_barplot
+for f in {output}; do rm -rf "$ROOT/$f"; done
 # formula variants run on the unfiltered table (upstream ANCOMBC_FORMULA_*)
-if [ -n "{config.ancombc_formula}" ]; then FORMULAS=$(echo {config.ancombc_formula} | tr ',' ' '); UNFILTERED=1; else FORMULAS=$(cat {input[3]}); UNFILTERED=0; fi
+if [ -n "{config.ancombc_formula}" ]; then FORMULAS=$(printf '%s' "{config.ancombc_formula}" | tr ',' ' '); UNFILTERED=1; else FORMULAS=$(cat {input[3]}); UNFILTERED=0; fi
 if [ -z "$FORMULAS" ]; then
     echo "WARNING: no suitable metadata category/formula found for ANCOM-BC" >&2
+    PUBLISH_OK=1
     exit 0
 fi
 for formula in $FORMULAS; do
     if [ "$UNFILTERED" = "1" ]; then TBL={input[1]}; else
         qiime feature-table filter-samples --i-table {input[1]} --m-metadata-file {input[0]} --p-where "${formula}<>''" --o-filtered-table work/qiime2_ancombc/${formula}.qza
+        [ -s work/qiime2_ancombc/${formula}.qza ] || { echo "ERROR: filtered table missing/empty: $formula" >&2; exit 1; }
         TBL=work/qiime2_ancombc/${formula}.qza
     fi
     qiime composition ancombc --i-table "$TBL" --m-metadata-file {input[0]} --p-prv-cut 0.1 --p-lib-cut 500 --p-alpha 0.05 --p-conserve --p-formula "$formula" --o-differentials work/qiime2_ancombc/${formula}.differentials.qza --verbose
+    [ -s work/qiime2_ancombc/${formula}.differentials.qza ] || { echo "ERROR: ANCOM-BC differentials missing/empty: $formula" >&2; exit 1; }
     qiime tools export --input-path work/qiime2_ancombc/${formula}.differentials.qza --output-path results/qiime2/ancombc/differentials/Category-${formula}-ASV
     qiime composition tabulate --i-data work/qiime2_ancombc/${formula}.differentials.qza --o-visualization work/qiime2_ancombc/${formula}.differentials.qzv
+    [ -s work/qiime2_ancombc/${formula}.differentials.qzv ] || { echo "ERROR: ANCOM-BC tabulate qzv missing/empty: $formula" >&2; exit 1; }
     qiime tools export --input-path work/qiime2_ancombc/${formula}.differentials.qzv --output-path results/qiime2/ancombc/differentials/Category-${formula}-ASV
     qiime composition da-barplot --i-data work/qiime2_ancombc/${formula}.differentials.qza --p-effect-size-threshold {config.ancombc_effect_size} --p-significance-threshold {config.ancombc_significance} --p-label-limit 1000 --o-visualization work/qiime2_ancombc/${formula}.da_barplot.qzv
+    [ -s work/qiime2_ancombc/${formula}.da_barplot.qzv ] || { echo "ERROR: ANCOM-BC da-barplot qzv missing/empty: $formula" >&2; exit 1; }
     qiime tools export --input-path work/qiime2_ancombc/${formula}.da_barplot.qzv --output-path results/qiime2/ancombc/da_barplot/Category-${formula}-ASV
     for lvl in $(seq {config.tax_agglom_min} 1 {config.tax_agglom_max}); do
         qiime taxa collapse --i-table "$TBL" --i-taxonomy {input[2]} --p-level $lvl --o-collapsed-table work/qiime2_ancombc/lvl${lvl}-${formula}.qza
+        [ -s work/qiime2_ancombc/lvl${lvl}-${formula}.qza ] || { echo "ERROR: level $lvl collapsed table missing/empty: $formula" >&2; exit 1; }
+        rm -rf work/qiime2_ancombc/exported
         qiime tools export --input-path work/qiime2_ancombc/lvl${lvl}-${formula}.qza --output-path work/qiime2_ancombc/exported
         biom convert -i work/qiime2_ancombc/exported/feature-table.biom -o work/qiime2_ancombc/lvl${lvl}-${formula}.feature-table.tsv --to-tsv
-        rm -rf work/qiime2_ancombc/exported
-        if [ $(grep -v '^#' -c work/qiime2_ancombc/lvl${lvl}-${formula}.feature-table.tsv) -lt 2 ]; then
-            echo "Summing your data at taxonomic level $lvl produced less than two rows (taxa), ANCOMBC can't proceed -- did you specify a bad reference taxonomy?" > results/qiime2/ancombc/differentials/Category-${formula}-level-${lvl}.WARNING.txt
-            echo "Summing your data at taxonomic level $lvl produced less than two rows (taxa), ANCOMBC can't proceed -- did you specify a bad reference taxonomy?" > results/qiime2/ancombc/da_barplot/Category-${formula}-level-${lvl}.WARNING.txt
+        nrows=$(awk '!/^#/ {n++} END {print n+0}' work/qiime2_ancombc/lvl${lvl}-${formula}.feature-table.tsv)
+        if [ "$nrows" -lt 2 ]; then
+            mkdir -p results/qiime2/ancombc/differentials/Category-${formula}-level-${lvl} results/qiime2/ancombc/da_barplot/Category-${formula}-level-${lvl}
+            echo "Summing your data at taxonomic level $lvl produced less than two rows (taxa), ANCOMBC can't proceed -- did you specify a bad reference taxonomy?" > results/qiime2/ancombc/differentials/Category-${formula}-level-${lvl}/WARNING.txt
+            echo "Summing your data at taxonomic level $lvl produced less than two rows (taxa), ANCOMBC can't proceed -- did you specify a bad reference taxonomy?" > results/qiime2/ancombc/da_barplot/Category-${formula}-level-${lvl}/WARNING.txt
         else
             qiime composition ancombc --i-table work/qiime2_ancombc/lvl${lvl}-${formula}.qza --m-metadata-file {input[0]} --p-prv-cut 0.1 --p-lib-cut 500 --p-alpha 0.05 --p-conserve --p-formula "$formula" --o-differentials work/qiime2_ancombc/lvl${lvl}-${formula}.differentials.qza --verbose
+            [ -s work/qiime2_ancombc/lvl${lvl}-${formula}.differentials.qza ] || { echo "ERROR: ANCOM-BC differentials missing/empty: $formula level $lvl" >&2; exit 1; }
             qiime tools export --input-path work/qiime2_ancombc/lvl${lvl}-${formula}.differentials.qza --output-path results/qiime2/ancombc/differentials/Category-${formula}-level-${lvl}
             qiime composition tabulate --i-data work/qiime2_ancombc/lvl${lvl}-${formula}.differentials.qza --o-visualization work/qiime2_ancombc/lvl${lvl}-${formula}.differentials.qzv
+            [ -s work/qiime2_ancombc/lvl${lvl}-${formula}.differentials.qzv ] || { echo "ERROR: ANCOM-BC tabulate qzv missing/empty: $formula level $lvl" >&2; exit 1; }
             qiime tools export --input-path work/qiime2_ancombc/lvl${lvl}-${formula}.differentials.qzv --output-path results/qiime2/ancombc/differentials/Category-${formula}-level-${lvl}
             qiime composition da-barplot --i-data work/qiime2_ancombc/lvl${lvl}-${formula}.differentials.qza --p-effect-size-threshold {config.ancombc_effect_size} --p-significance-threshold {config.ancombc_significance} --p-label-limit 1000 --o-visualization work/qiime2_ancombc/lvl${lvl}-${formula}.da_barplot.qzv
+            [ -s work/qiime2_ancombc/lvl${lvl}-${formula}.da_barplot.qzv ] || { echo "ERROR: ANCOM-BC da-barplot qzv missing/empty: $formula level $lvl" >&2; exit 1; }
             qiime tools export --input-path work/qiime2_ancombc/lvl${lvl}-${formula}.da_barplot.qzv --output-path results/qiime2/ancombc/da_barplot/Category-${formula}-level-${lvl}
         fi
     done
 done
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "differential-abundance"]
 
@@ -1889,7 +2398,7 @@ time_limit = "24h"
 [[rules]]
 name = "qiime2_ancombc2"
 description = "QIIME2 ANCOM-BC2 differential abundance at ASV and tax levels"
-when = "config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_taxonomy && (config.ancombc2 || config.ancombc2_formula != \"\")"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && !config.skip_taxonomy && (config.ancombc2 || config.ancombc2_formula != \"\")"
 input = [
     "{config.metadata_file}",
     "intermediates/qiime2/table.qza",
@@ -1900,60 +2409,84 @@ output = [
     "results/qiime2/ancombc2/Category-group-ASV/differentials/index.html",
     "results/qiime2/ancombc2/Category-group-ASV/ASV-group.visualizer.qzv",
     "results/qiime2/ancombc2/Category-group-ASV/ASV-group.volcano_plot.svg",
-    "results/qiime2/ancombc2/Category-group-level-2/differentials/index.html",
-    "results/qiime2/ancombc2/Category-group-level-3/differentials/index.html",
-    "results/qiime2/ancombc2/Category-group-level-4/differentials/index.html",
-    "results/qiime2/ancombc2/Category-group-level-5/differentials/index.html",
-    "results/qiime2/ancombc2/Category-group-level-6/differentials/index.html",
+    "results/qiime2/ancombc2/Category-group-level-2/differentials/",
+    "results/qiime2/ancombc2/Category-group-level-3/differentials/",
+    "results/qiime2/ancombc2/Category-group-level-4/differentials/",
+    "results/qiime2/ancombc2/Category-group-level-5/differentials/",
+    "results/qiime2/ancombc2/Category-group-level-6/differentials/",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_ancombc2/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_ancombc2/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_ancombc2/numbacache"
-mkdir -p results/qiime2/ancombc2
-if [ -n "{config.ancombc2_formula}" ]; then FORMULAS=$(echo {config.ancombc2_formula} | tr ',' ' '); UNFILTERED=1; else FORMULAS=$(cat {input[3]}); UNFILTERED=0; fi
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_ancombc2
+rm -rf results/qiime2/ancombc2
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_ancombc2/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_ancombc2/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_ancombc2/numbacache"
+mkdir -p work/qiime2_ancombc2/xdgconfig work/qiime2_ancombc2/mplconfigdir work/qiime2_ancombc2/numbacache results/qiime2/ancombc2
+for f in {output}; do rm -rf "$ROOT/$f"; done
+if [ -n "{config.ancombc2_formula}" ]; then FORMULAS=$(printf '%s' "{config.ancombc2_formula}" | tr ',' ' '); UNFILTERED=1; else FORMULAS=$(cat {input[3]}); UNFILTERED=0; fi
 if [ -z "$FORMULAS" ]; then
     echo "WARNING: no suitable metadata category/formula found for ANCOM-BC2" >&2
+    PUBLISH_OK=1
     exit 0
 fi
 for formula in $FORMULAS; do
     if [ "$UNFILTERED" = "1" ]; then TBL={input[1]}; else
         qiime feature-table filter-samples --i-table {input[1]} --m-metadata-file {input[0]} --p-where "${formula}<>''" --o-filtered-table work/qiime2_ancombc2/${formula}.qza
+        [ -s work/qiime2_ancombc2/${formula}.qza ] || { echo "ERROR: filtered table missing/empty: $formula" >&2; exit 1; }
         TBL=work/qiime2_ancombc2/${formula}.qza
     fi
-    # ASV-level
+    # ASV level
     qiime composition ancombc2 --i-table "$TBL" --m-metadata-file {input[0]} --p-p-adjust-method "holm" --p-prevalence-cutoff 0.1 --p-alpha 0.05 --p-fixed-effects-formula "$formula" --o-ancombc2-output work/qiime2_ancombc2/ASV-${formula}.differentials.qza --p-num-processes {threads} --verbose
+    [ -s work/qiime2_ancombc2/ASV-${formula}.differentials.qza ] || { echo "ERROR: ANCOM-BC2 ASV differentials missing/empty: $formula" >&2; exit 1; }
+    mkdir -p results/qiime2/ancombc2/Category-${formula}-ASV/differentials
     qiime tools export --input-path work/qiime2_ancombc2/ASV-${formula}.differentials.qza --output-path results/qiime2/ancombc2/Category-${formula}-ASV/differentials
     qiime composition tabulate --i-data work/qiime2_ancombc2/ASV-${formula}.differentials.qza --o-visualization work/qiime2_ancombc2/ASV-${formula}.differentials.qzv
+    [ -s work/qiime2_ancombc2/ASV-${formula}.differentials.qzv ] || { echo "ERROR: ANCOM-BC2 tabulate qzv missing/empty: $formula" >&2; exit 1; }
     qiime tools export --input-path work/qiime2_ancombc2/ASV-${formula}.differentials.qzv --output-path results/qiime2/ancombc2/Category-${formula}-ASV/differentials
     qiime composition ancombc2-visualizer --i-data work/qiime2_ancombc2/ASV-${formula}.differentials.qza --o-visualization work/qiime2_ancombc2/ASV-${formula}.visualizer.qzv
+    [ -s work/qiime2_ancombc2/ASV-${formula}.visualizer.qzv ] || { echo "ERROR: ANCOM-BC2 visualizer qzv missing/empty: $formula" >&2; exit 1; }
+    mkdir -p results/qiime2/ancombc2/Category-${formula}-ASV
     # 'qiime tools export' does not produce a valid html
     mv work/qiime2_ancombc2/ASV-${formula}.visualizer.qzv results/qiime2/ancombc2/Category-${formula}-ASV/ASV-${formula}.visualizer.qzv
     # volcano plot
-    cd results/qiime2/ancombc2/Category-${formula}-ASV
-    Rscript ../../../../scripts/ancombc_volcanoplot.r differentials/lfc.jsonl differentials/q.jsonl 0.05 1 0 differentials/p.jsonl differentials/se.jsonl differentials/passed_ss.jsonl "ASV-"
-    cd "$OLDPWD"
+    ( cd "$ROOT/results/qiime2/ancombc2/Category-${formula}-ASV" && Rscript "$ROOT/scripts/ancombc_volcanoplot.r" differentials/lfc.jsonl differentials/q.jsonl 0.05 1 0 differentials/p.jsonl differentials/se.jsonl differentials/passed_ss.jsonl "ASV-" )
     for lvl in $(seq {config.tax_agglom_min} 1 {config.tax_agglom_max}); do
         qiime taxa collapse --i-table "$TBL" --i-taxonomy {input[2]} --p-level $lvl --o-collapsed-table work/qiime2_ancombc2/lvl${lvl}-${formula}.qza
+        [ -s work/qiime2_ancombc2/lvl${lvl}-${formula}.qza ] || { echo "ERROR: level $lvl collapsed table missing/empty: $formula" >&2; exit 1; }
+        rm -rf work/qiime2_ancombc2/exported
         qiime tools export --input-path work/qiime2_ancombc2/lvl${lvl}-${formula}.qza --output-path work/qiime2_ancombc2/exported
         biom convert -i work/qiime2_ancombc2/exported/feature-table.biom -o work/qiime2_ancombc2/lvl${lvl}-${formula}.feature-table.tsv --to-tsv
-        rm -rf work/qiime2_ancombc2/exported
-        if [ $(grep -v '^#' -c work/qiime2_ancombc2/lvl${lvl}-${formula}.feature-table.tsv) -lt 2 ]; then
-            mkdir -p results/qiime2/ancombc2/Category-${formula}-level-${lvl}/differentials
+        nrows=$(awk '!/^#/ {n++} END {print n+0}' work/qiime2_ancombc2/lvl${lvl}-${formula}.feature-table.tsv)
+        mkdir -p results/qiime2/ancombc2/Category-${formula}-level-${lvl}/differentials
+        if [ "$nrows" -lt 2 ]; then
             echo "Summing your data at taxonomic level $lvl produced less than two rows (taxa), ANCOMBC2 can't proceed -- did you specify a bad reference taxonomy?" > results/qiime2/ancombc2/Category-${formula}-level-${lvl}/differentials/WARNING.txt
         else
             qiime composition ancombc2 --i-table work/qiime2_ancombc2/lvl${lvl}-${formula}.qza --m-metadata-file {input[0]} --p-p-adjust-method "holm" --p-prevalence-cutoff 0.1 --p-alpha 0.05 --p-fixed-effects-formula "$formula" --o-ancombc2-output work/qiime2_ancombc2/lvl${lvl}-${formula}.differentials.qza --p-num-processes {threads} --verbose
+            [ -s work/qiime2_ancombc2/lvl${lvl}-${formula}.differentials.qza ] || { echo "ERROR: ANCOM-BC2 differentials missing/empty: $formula level $lvl" >&2; exit 1; }
             qiime tools export --input-path work/qiime2_ancombc2/lvl${lvl}-${formula}.differentials.qza --output-path results/qiime2/ancombc2/Category-${formula}-level-${lvl}/differentials
             qiime composition tabulate --i-data work/qiime2_ancombc2/lvl${lvl}-${formula}.differentials.qza --o-visualization work/qiime2_ancombc2/lvl${lvl}-${formula}.differentials.qzv
+            [ -s work/qiime2_ancombc2/lvl${lvl}-${formula}.differentials.qzv ] || { echo "ERROR: ANCOM-BC2 tabulate qzv missing/empty: $formula level $lvl" >&2; exit 1; }
             qiime tools export --input-path work/qiime2_ancombc2/lvl${lvl}-${formula}.differentials.qzv --output-path results/qiime2/ancombc2/Category-${formula}-level-${lvl}/differentials
             qiime composition ancombc2-visualizer --i-data work/qiime2_ancombc2/lvl${lvl}-${formula}.differentials.qza --o-visualization work/qiime2_ancombc2/lvl${lvl}-${formula}.visualizer.qzv
+            [ -s work/qiime2_ancombc2/lvl${lvl}-${formula}.visualizer.qzv ] || { echo "ERROR: ANCOM-BC2 visualizer qzv missing/empty: $formula level $lvl" >&2; exit 1; }
             mv work/qiime2_ancombc2/lvl${lvl}-${formula}.visualizer.qzv results/qiime2/ancombc2/Category-${formula}-level-${lvl}/lvl${lvl}-${formula}.visualizer.qzv
-            cd results/qiime2/ancombc2/Category-${formula}-level-${lvl}
-            Rscript ../../../../scripts/ancombc_volcanoplot.r differentials/lfc.jsonl differentials/q.jsonl 0.05 1 0 differentials/p.jsonl differentials/se.jsonl differentials/passed_ss.jsonl "lvl${lvl}-"
-            cd "$OLDPWD"
+            ( cd "$ROOT/results/qiime2/ancombc2/Category-${formula}-level-${lvl}" && Rscript "$ROOT/scripts/ancombc_volcanoplot.r" differentials/lfc.jsonl differentials/q.jsonl 0.05 1 0 differentials/p.jsonl differentials/se.jsonl differentials/passed_ss.jsonl "lvl${lvl}-" )
         fi
     done
 done
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "differential-abundance"]
 
@@ -1970,30 +2503,64 @@ time_limit = "24h"
 # silva.fna/silva.tax (taxref_reformat_qiime_silva138.sh), import,
 # extract primer regions with the configured primers and train a
 # Naive-Bayes classifier. Requires primer_fwd/primer_rev (like
-# upstream: extract-reads with empty primers fails in QIIME2).
+# upstream: extract-reads with empty primers fails in QIIME2). When a
+# user-supplied qiime_classifier is set, this rule instead stages that
+# file at the same declared intermediates/qiime2/classifier.qza path
+# (skipping download/training), so qiime2_classify's input always has a
+# producer.
 [[rules]]
 name = "qiime2_preptax"
-description = "Train a QIIME2 Naive-Bayes classifier from the SILVA reference"
-when = "config.run_qiime2 && !config.skip_taxonomy && config.qiime_ref_taxonomy != \"\" && config.qiime_classifier == \"\""
+description = "Train or stage a QIIME2 Naive-Bayes classifier"
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_taxonomy && (config.qiime_ref_taxonomy != \"\" || config.qiime_classifier != \"\")"
 input = []
 output = ["intermediates/qiime2/classifier.qza"]
 shell = '''
 set -euo pipefail
-export XDG_CONFIG_HOME="work/qiime2_preptax/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_preptax/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_preptax/numbacache"
-mkdir -p work/qiime2_preptax intermediates/qiime2
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_preptax
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_preptax/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_preptax/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_preptax/numbacache"
+mkdir -p work/qiime2_preptax/xdgconfig work/qiime2_preptax/mplconfigdir work/qiime2_preptax/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
+if [ -n "{config.qiime_classifier}" ]; then
+    [ -f "{config.qiime_classifier}" ] || { echo "ERROR: qiime_classifier file not found: {config.qiime_classifier}" >&2; exit 1; }
+    cp "{config.qiime_classifier}" work/qiime2_preptax/classifier.qza
+    [ -s work/qiime2_preptax/classifier.qza ] || { echo "ERROR: staged qiime_classifier is empty" >&2; exit 1; }
+    mv work/qiime2_preptax/classifier.qza {output[0]}
+    PUBLISH_OK=1
+    exit 0
+fi
+[ -n "{config.primer_fwd}" ] && [ -n "{config.primer_rev}" ] || { echo "ERROR: training qiime_ref_taxonomy requires non-empty primer_fwd and primer_rev" >&2; exit 1; }
+url1=$(printf '%s' "{config.qiime_ref_taxonomy_urls}" | cut -d, -f1)
+url2=$(printf '%s' "{config.qiime_ref_taxonomy_urls}" | cut -d, -f2)
+[ -n "$url1" ] && [ -n "$url2" ] || { echo "ERROR: qiime_ref_taxonomy_urls must list two comma-separated URLs" >&2; exit 1; }
 cd work/qiime2_preptax
-# Overwrite fresh each run: remove stale reference archives so a failed
-# download cannot be masked by files from an earlier run.
-rm -f ref_seqs.qza ref_tax.qza
-curl -fsSL -o ref_seqs.qza $(echo {config.qiime_ref_taxonomy_urls} | cut -d, -f1)
-curl -fsSL -o ref_tax.qza $(echo {config.qiime_ref_taxonomy_urls} | cut -d, -f2)
-sh ../../scripts/taxref_reformat_qiime_silva138.sh
-qiime tools import --type 'FeatureData[Sequence]' --input-path silva.fna --output-path ref-seq.qza
-qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTaxonomyFormat --input-path silva.tax --output-path ref-taxonomy.qza
-qiime feature-classifier extract-reads --p-n-jobs {threads} --i-sequences ref-seq.qza --p-f-primer {config.primer_fwd} --p-r-primer {config.primer_rev} --o-reads ref-seq-extracted.qza --quiet
-qiime feature-classifier fit-classifier-naive-bayes --i-reference-reads ref-seq-extracted.qza --i-reference-taxonomy ref-taxonomy.qza --o-classifier "$OLDPWD/intermediates/qiime2/classifier.qza" --quiet
+# Overwrite fresh each run: a failed download cannot be masked by old files.
+rm -f ref_seqs.qza ref_tax.qza silva.tax silva.fna
+curl -fsSL -o ref_seqs.qza "$url1"
+curl -fsSL -o ref_tax.qza "$url2"
+sh "$ROOT/scripts/taxref_reformat_qiime_silva138.sh"
+[ -s silva.fna ] && [ -s silva.tax ] || { echo "ERROR: reformatted SILVA reference missing/empty" >&2; exit 1; }
+cd "$ROOT"
+qiime tools import --type 'FeatureData[Sequence]' --input-path work/qiime2_preptax/silva.fna --output-path work/qiime2_preptax/ref-seq.qza
+[ -s work/qiime2_preptax/ref-seq.qza ] || { echo "ERROR: imported reference sequences missing/empty" >&2; exit 1; }
+qiime tools import --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTaxonomyFormat --input-path work/qiime2_preptax/silva.tax --output-path work/qiime2_preptax/ref-taxonomy.qza
+[ -s work/qiime2_preptax/ref-taxonomy.qza ] || { echo "ERROR: imported reference taxonomy missing/empty" >&2; exit 1; }
+qiime feature-classifier extract-reads --p-n-jobs {threads} --i-sequences work/qiime2_preptax/ref-seq.qza --p-f-primer "{config.primer_fwd}" --p-r-primer "{config.primer_rev}" --o-reads work/qiime2_preptax/ref-seq-extracted.qza --quiet
+[ -s work/qiime2_preptax/ref-seq-extracted.qza ] || { echo "ERROR: extracted reference reads missing/empty" >&2; exit 1; }
+qiime feature-classifier fit-classifier-naive-bayes --i-reference-reads work/qiime2_preptax/ref-seq-extracted.qza --i-reference-taxonomy work/qiime2_preptax/ref-taxonomy.qza --o-classifier {output[0]} --quiet
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "taxonomy"]
 
@@ -2015,26 +2582,40 @@ time_limit = "24h"
 [[rules]]
 name = "qiime2_classify"
 description = "Classify ASVs with a trained QIIME2 classifier"
-when = "config.run_qiime2 && !config.skip_taxonomy && (config.qiime_ref_taxonomy != \"\" || config.qiime_classifier != \"\") && (config.pplace_tree == \"\" || config.pplace_taxonomy == \"\") && config.skip_dada_taxonomy && config.sintax_ref_tax_custom == \"\" && config.kraken2_ref_tax_custom == \"\" && config.sidle_ref_tax_custom == \"\""
+when = "!config.skip_qiime && config.run_qiime2 && !config.skip_taxonomy && (config.qiime_ref_taxonomy != \"\" || config.qiime_classifier != \"\") && (config.pplace_tree == \"\" || config.pplace_taxonomy == \"\") && config.sintax_ref_tax_custom == \"\" && config.kraken2_ref_tax_custom == \"\" && config.sidle_ref_tax_custom == \"\""
 input = ["intermediates/qiime2/rep-seqs.qza", "intermediates/qiime2/classifier.qza"]
 output = [
     "intermediates/qiime2/taxonomy.qza",
     "results/qiime2/taxonomy/taxonomy.tsv",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_classify/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_classify/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_classify/numbacache"
-mkdir -p work/qiime2_classify results/qiime2/taxonomy
-# user-supplied pre-trained classifier (skips qiime2_preptax training)
-if [ -n "{config.qiime_classifier}" ] && [ ! -f intermediates/qiime2/classifier.qza ]; then
-    cp {config.qiime_classifier} intermediates/qiime2/classifier.qza
-fi
-qiime feature-classifier classify-sklearn --i-classifier intermediates/qiime2/classifier.qza --p-n-jobs {threads} --i-reads {input[0]} --o-classification work/qiime2_classify/taxonomy.qza --verbose
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_classify
+rm -rf results/qiime2/taxonomy
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_classify/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_classify/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_classify/numbacache"
+mkdir -p work/qiime2_classify/xdgconfig work/qiime2_classify/mplconfigdir work/qiime2_classify/numbacache results/qiime2/taxonomy
+for f in {output}; do rm -rf "$ROOT/$f"; done
+qiime feature-classifier classify-sklearn --i-classifier {input[1]} --p-n-jobs {threads} --i-reads {input[0]} --o-classification work/qiime2_classify/taxonomy.qza --verbose
+[ -s work/qiime2_classify/taxonomy.qza ] || { echo "ERROR: classify-sklearn output missing/empty" >&2; exit 1; }
 qiime metadata tabulate --m-input-file work/qiime2_classify/taxonomy.qza --o-visualization work/qiime2_classify/taxonomy.qzv --verbose
+[ -s work/qiime2_classify/taxonomy.qzv ] || { echo "ERROR: taxonomy tabulate qzv missing/empty" >&2; exit 1; }
 qiime tools export --input-path work/qiime2_classify/taxonomy.qza --output-path results/qiime2/taxonomy
 qiime tools export --input-path work/qiime2_classify/taxonomy.qzv --output-path results/qiime2/taxonomy
 cp work/qiime2_classify/taxonomy.qza {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "taxonomy"]
 
@@ -2563,7 +3144,11 @@ output = [
     "results/summary_report/summary_report.html",
 ]
 shell = '''
-mkdir -p work/summary_report results/summary_report
+set -euo pipefail
+ROOT="$PWD"
+rm -rf work/summary_report
+mkdir -p work/summary_report/xdgconfig results/summary_report
+rm -f results/summary_report/summary_report.html
 cp {input[0]} work/summary_report/template.Rmd
 cp {input[1]} work/summary_report/nf-core_style.css
 cp {input[2]} work/summary_report/nf-core-ampliseq_logo_light_long.png
@@ -2579,10 +3164,24 @@ cp {input[11]} work/summary_report/{config.run_id}_1.err.svg
 cp {input[12]} work/summary_report/{config.run_id}_2.err.svg
 cp {input[13]} work/summary_report/cutadapt_summary.tsv
 cp {input[14]} work/summary_report/metadata.tsv
-cp {input[15]} work/summary_report/filterAndTrim.args.txt
+# The filterAndTrim args arrive via expand_inputs (one per sample); pick the
+# first declared one without relying on an out-of-range fixed index.
+ARGS_FILE=""
+for f in {input}; do
+    case "$f" in
+        *.filterAndTrim.args.txt) ARGS_FILE="$f"; break ;;
+    esac
+done
+[ -n "$ARGS_FILE" ] || { echo "ERROR: no filterAndTrim.args.txt among declared inputs" >&2; exit 1; }
+cp "$ARGS_FILE" work/summary_report/filterAndTrim.args.txt
 cd work/summary_report
-TRUNCLENF=$(cat ../../intermediates/dada2/trunclenf.txt 2>/dev/null || echo 'null')
-TRUNCLENR=$(cat ../../intermediates/dada2/trunclenr.txt 2>/dev/null || echo 'null')
+if [ "{config.illumina_pe_readthrough}" = "true" ]; then
+    TRUNCLENF=null
+    TRUNCLENR=null
+else
+    TRUNCLENF=$(cat "$ROOT/intermediates/dada2/trunclenf.txt" 2>/dev/null || echo 'null')
+    TRUNCLENR=$(cat "$ROOT/intermediates/dada2/trunclenr.txt" 2>/dev/null || echo 'null')
+fi
 params=()
 params+=("css='nf-core_style.css'")
 params+=("report_logo='nf-core-ampliseq_logo_light_long.png'")
@@ -2594,6 +3193,8 @@ if [ "$TRUNCLENF" != "null" ]; then
     params+=("trunc_qmin={config.trunc_qmin},trunc_rmin={config.trunc_rmin}")
     params+=("trunclenf='$TRUNCLENF'")
     params+=("trunclenr='$TRUNCLENR'")
+else
+    params+=("trunclenf='null',trunclenr='null'")
 fi
 params+=("max_ee={config.max_ee}")
 params+=("dada_qc_f_path='FW_qual_stats.svg',dada_qc_r_path='RV_qual_stats.svg',dada_pp_qc_f_path='FW_preprocessed_qual_stats.svg',dada_pp_qc_r_path='RV_preprocessed_qual_stats.svg'")
@@ -2606,14 +3207,14 @@ params+=("dada_stats_path='DADA2_stats.tsv'")
 params+=("mergepairs_strategy='{config.mergepairs_strategy}'")
 params+=("min_len_asv=0,max_len_asv=0")
 params+=("dada_min_boot={config.dada_min_boot}")
-if [ "{config.cut_its}" != "none" ] && [ -f ../../results/itsx/ASV_ITS_seqs.summary.txt ]; then
-    cp ../../results/itsx/ASV_ITS_seqs.summary.txt itsx_cutasv_summary.txt
+if [ "{config.cut_its}" != "none" ] && [ -f "$ROOT/results/itsx/ASV_ITS_seqs.summary.txt" ]; then
+    cp "$ROOT/results/itsx/ASV_ITS_seqs.summary.txt" itsx_cutasv_summary.txt
     params+=("itsx_cutasv_summary='itsx_cutasv_summary.txt',cut_its='{config.cut_its}'")
 fi
 params+=("dada2_taxonomy='ASV_tax_species.tsv'")
 params+=("dada2_ref_tax_title='{config.dada_ref_taxonomy_title}',dada2_ref_tax_file='{config.dada_ref_taxonomy_urls}',dada2_ref_tax_citation='{config.dada_ref_taxonomy_citation}'")
-if [ -f ../../results/SBDI/annotation.tsv ]; then
-    cp ../../results/SBDI/event.tsv ../../results/SBDI/dna.tsv ../../results/SBDI/emof.tsv ../../results/SBDI/asv-table.tsv ../../results/SBDI/annotation.tsv .
+if [ -f "$ROOT/results/SBDI/annotation.tsv" ]; then
+    cp "$ROOT"/results/SBDI/event.tsv "$ROOT"/results/SBDI/dna.tsv "$ROOT"/results/SBDI/emof.tsv "$ROOT"/results/SBDI/asv-table.tsv "$ROOT"/results/SBDI/annotation.tsv .
     mkdir -p sbdi
     mv event.tsv dna.tsv emof.tsv asv-table.tsv annotation.tsv sbdi/
     params+=("sbdi='sbdi/event.tsv,sbdi/dna.tsv,sbdi/emof.tsv,sbdi/asv-table.tsv,sbdi/annotation.tsv'")
@@ -2622,7 +3223,7 @@ fi
 # single phyloseq=/tse= param — upstream phyloseq.join(",") takes one
 # comma-joined path list per object type.
 ro_phyloseq=""
-for f in ../../results/phyloseq/*_phyloseq.rds; do
+for f in "$ROOT"/results/phyloseq/*_phyloseq.rds; do
     [ -f "$f" ] || continue
     mkdir -p phyloseq
     cp "$f" phyloseq/
@@ -2632,7 +3233,7 @@ if [ -n "$ro_phyloseq" ]; then
     params+=("phyloseq='$ro_phyloseq'")
 fi
 ro_tse=""
-for f in ../../results/treesummarizedexperiment/*_TreeSummarizedExperiment.rds; do
+for f in "$ROOT"/results/treesummarizedexperiment/*_TreeSummarizedExperiment.rds; do
     [ -f "$f" ] || continue
     mkdir -p tse
     cp "$f" tse/
@@ -2647,7 +3248,8 @@ library(rmarkdown)
 file.copy("./template.Rmd", "./template_copy.Rmd", overwrite = TRUE)
 rmarkdown::render("template_copy.Rmd", output_file = "summary_report.html", params = list(${params_string}), envir = new.env())
 REOF
-cp summary_report.html "$OLDPWD/results/summary_report/summary_report.html"
+[ -s summary_report.html ] || { echo "ERROR: summary_report.html missing/empty" >&2; exit 1; }
+cp summary_report.html "$ROOT/results/summary_report/summary_report.html"
 '''
 tags = ["reporting"]
 
@@ -3272,7 +3874,19 @@ output = [
     "intermediates/sidle/db_sequences.fasta",
 ]
 shell = '''
-mkdir -p work/sidle_db_prep intermediates/sidle
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_db_prep"
+rm -rf "$WRK"
+rm -rf intermediates/sidle/db.ready
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle
+for f in {output}; do rm -rf "$ROOT/$f"; done
 TAX="{config.sidle_ref_tax_custom}"
 SEQ="{config.sidle_ref_seq_custom}"
 REG="{config.sidle_regions}"
@@ -3291,16 +3905,24 @@ for pair in "sidle_trim_lengths:$LEN" "sidle_fw_primers:$FW" "sidle_rv_primers:$
     if [ "$NK" -ne "$NT" ]; then echo "SIDLE: $key has $NK entries but sidle_regions has $NT — the lists must be positionally aligned" >&2; exit 1; fi
 done
 for list in "$REG" "$LEN" "$FW" "$RV"; do
-    echo "$list" | awk -F, '{ for (i=1;i<=NF;i++) { gsub(/^[ \t]+|[ \t]+$/, "", $i); if ($i == "") exit 1 } }' || { echo "SIDLE: empty entry in a sidle parameter list" >&2; exit 1; }
+    echo "$list" | awk -F, '{ for (i=1;i<=NF;i++) { gsub(/^[ 	]+|[ 	]+$/, "", $i); if ($i == "") exit 1 } }' || { echo "SIDLE: empty entry in a sidle parameter list" >&2; exit 1; }
 done
 ALN="{config.sidle_ref_aln_custom}"
 if [ -n "$ALN" ] && [ ! -f "$ALN" ]; then echo "SIDLE: sidle_ref_aln_custom file not found: $ALN" >&2; exit 1; fi
 TREE="{config.sidle_ref_tree_custom}"
 if [ -n "$TREE" ] && [ ! -f "$TREE" ]; then echo "SIDLE: sidle_ref_tree_custom file not found: $TREE" >&2; exit 1; fi
-cp "$TAX" work/sidle_db_prep/db_taxonomy.txt
-cp "$SEQ" work/sidle_db_prep/db_sequences.fasta
-echo "$TAX" > work/sidle_db_prep/db.ready
-cp work/sidle_db_prep/db_taxonomy.txt work/sidle_db_prep/db_sequences.fasta work/sidle_db_prep/db.ready "$OLDPWD/intermediates/sidle/"
+cp "$TAX" "$WRK/db_taxonomy.txt"
+cp "$SEQ" "$WRK/db_sequences.fasta"
+echo "$TAX" > "$WRK/db.ready"
+cp "$WRK/db_taxonomy.txt" "$WRK/db_sequences.fasta" "$WRK/db.ready" "$ROOT/intermediates/sidle/"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle", "reference"]
 
@@ -3329,15 +3951,33 @@ output = [
     "intermediates/sidle/db_taxonomy.qza",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_indb/xdgconfig"
-export MPLCONFIGDIR="work/sidle_indb/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_indb/numbacache"
-mkdir -p work/sidle_indb intermediates/sidle
-cp {input[0]} {input[1]} work/sidle_indb/
-cd work/sidle_indb
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_indb"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle
+for f in {output}; do rm -rf "$ROOT/$f"; done
+cp {input[0]} {input[1]} "$WRK/"
+cd "$WRK"
 qiime tools import --input-path db_sequences.fasta --output-path db_sequences.qza --type 'FeatureData[Sequence]'
+[ -s db_sequences.qza ] || { echo "ERROR: SIDLE db sequence import missing/empty" >&2; exit 1; }
 qiime tools import --input-path db_taxonomy.txt --output-path db_taxonomy.qza --type 'FeatureData[Taxonomy]' --input-format HeaderlessTSVTaxonomyFormat
-cp db_sequences.qza db_taxonomy.qza "$OLDPWD/intermediates/sidle/"
+[ -s db_taxonomy.qza ] || { echo "ERROR: SIDLE db taxonomy import missing/empty" >&2; exit 1; }
+mv db_sequences.qza db_taxonomy.qza "$ROOT/intermediates/sidle/"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle", "reference"]
 
@@ -3360,13 +4000,32 @@ when = "config.sidle_ref_tax_custom != \"\" && config.sidle_ref_aln_custom != \"
 input = ["intermediates/sidle/db.ready"]
 output = ["intermediates/sidle/db_alignedsequences.qza"]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_indbaligned/xdgconfig"
-export MPLCONFIGDIR="work/sidle_indbaligned/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_indbaligned/numbacache"
-mkdir -p work/sidle_indbaligned intermediates/sidle
-cd work/sidle_indbaligned
-qiime tools import --input-path {config.sidle_ref_aln_custom} --output-path db_alignedsequences.qza --type 'FeatureData[AlignedSequence]'
-cp db_alignedsequences.qza "$OLDPWD/intermediates/sidle/"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_indbaligned"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle
+for f in {output}; do rm -rf "$ROOT/$f"; done
+cp {input[0]} "$WRK/"
+cp "{config.sidle_ref_aln_custom}" "$WRK/db_aligned.fasta"
+cd "$WRK"
+qiime tools import --input-path db_aligned.fasta --output-path db_alignedsequences.qza --type 'FeatureData[AlignedSequence]'
+[ -s db_alignedsequences.qza ] || { echo "ERROR: SIDLE aligned import missing/empty" >&2; exit 1; }
+mv db_alignedsequences.qza "$ROOT/intermediates/sidle/"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle", "reference"]
 
@@ -3397,15 +4056,33 @@ output = [
     "intermediates/sidle/db_filtered_sequences_tax.qza",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_dbfilt/xdgconfig"
-export MPLCONFIGDIR="work/sidle_dbfilt/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_dbfilt/numbacache"
-mkdir -p work/sidle_dbfilt intermediates/sidle
-cp {input[0]} {input[1]} work/sidle_dbfilt/
-cd work/sidle_dbfilt
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_dbfilt"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle
+for f in {output}; do rm -rf "$ROOT/$f"; done
+cp {input[0]} {input[1]} "$WRK/"
+cd "$WRK"
 qiime rescript cull-seqs --p-n-jobs {threads} --i-sequences db_sequences.qza --o-clean-sequences db_filtered_sequences.qza
+[ -s db_filtered_sequences.qza ] || { echo "ERROR: SIDLE cull-seqs output missing/empty" >&2; exit 1; }
 qiime taxa filter-seqs --i-sequences db_filtered_sequences.qza --i-taxonomy db_taxonomy.qza --o-filtered-sequences db_filtered_sequences_tax.qza
-cp db_filtered_sequences.qza db_filtered_sequences_tax.qza "$OLDPWD/intermediates/sidle/"
+[ -s db_filtered_sequences_tax.qza ] || { echo "ERROR: SIDLE taxa filter-seqs output missing/empty" >&2; exit 1; }
+mv db_filtered_sequences.qza db_filtered_sequences_tax.qza "$ROOT/intermediates/sidle/"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle", "reference"]
 
@@ -3437,16 +4114,35 @@ output = [
     "intermediates/sidle/asv/rep-seqs.qza",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_in/xdgconfig"
-export MPLCONFIGDIR="work/sidle_in/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_in/numbacache"
-mkdir -p work/sidle_in intermediates/sidle/asv
-cp {input[0]} {input[1]} work/sidle_in/
-cd work/sidle_in
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_in"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle/asv
+for f in {output}; do rm -rf "$ROOT/$f"; done
+cp {input[0]} {input[1]} "$WRK/"
+cd "$WRK"
 biom convert -i ASV_table.tsv -o table.biom --table-type="OTU table" --to-hdf5
+[ -s table.biom ] || { echo "ERROR: SIDLE biom conversion missing/empty" >&2; exit 1; }
 qiime tools import --input-path table.biom --output-path table.qza --type 'FeatureTable[Frequency]' --input-format BIOMV210Format
+[ -s table.qza ] || { echo "ERROR: SIDLE table import missing/empty" >&2; exit 1; }
 qiime tools import --input-path ASV_seqs.fasta --output-path rep-seqs.qza --type 'FeatureData[Sequence]'
-cp table.qza rep-seqs.qza "$OLDPWD/intermediates/sidle/asv/"
+[ -s rep-seqs.qza ] || { echo "ERROR: SIDLE rep-seqs import missing/empty" >&2; exit 1; }
+mv table.qza rep-seqs.qza "$ROOT/intermediates/sidle/asv/"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle"]
 
@@ -3477,17 +4173,35 @@ output = [
     "intermediates/sidle/trimmed/{region}_rep-seqs.qza",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_trim/xdgconfig"
-export MPLCONFIGDIR="work/sidle_trim/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_trim/numbacache"
-mkdir -p work/sidle_trim intermediates/sidle/trimmed
-cp {input[0]} {input[1]} work/sidle_trim/
-IDX=$(awk -F, -v r="{region}" '{ for (i=1;i<=NF;i++) { gsub(/^[ \t]+|[ \t]+$/, "", $i); if ($i == r) { print i; exit } } }' <<< "{config.sidle_regions}")
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_trim/{region}"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle/trimmed
+for f in {output}; do rm -rf "$ROOT/$f"; done
+cp {input[0]} {input[1]} "$WRK/"
+IDX=$(awk -F, -v r="{region}" '{ for (i=1;i<=NF;i++) { gsub(/^[ 	]+|[ 	]+$/, "", $i); if ($i == r) { print i; exit } } }' <<< "{config.sidle_regions}")
+if [ -z "$IDX" ]; then echo "SIDLE: region {region} not found in sidle_regions" >&2; exit 1; fi
 LEN=$(cut -d, -f"$IDX" <<< "{config.sidle_trim_lengths}" | tr -d ' ')
-if [ -z "$LEN" ]; then echo "SIDLE: no trim length found for region {region}" >&2; exit 1; fi
-cd work/sidle_trim
+case "$LEN" in ''|*[!0-9]*) echo "SIDLE: no numeric trim length found for region {region}: '$LEN'" >&2; exit 1 ;; esac
+cd "$WRK"
 qiime sidle trim-dada2-posthoc --i-table table.qza --i-representative-sequences rep-seqs.qza --p-trim-length "$LEN" --o-trimmed-table {region}_table.qza --o-trimmed-representative-sequences {region}_rep-seqs.qza
-cp {region}_table.qza {region}_rep-seqs.qza "$OLDPWD/intermediates/sidle/trimmed/"
+[ -s {region}_table.qza ] && [ -s {region}_rep-seqs.qza ] || { echo "ERROR: SIDLE trim outputs missing/empty for {region}" >&2; exit 1; }
+mv {region}_table.qza {region}_rep-seqs.qza "$ROOT/intermediates/sidle/trimmed/"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle"]
 
@@ -3515,20 +4229,40 @@ output = [
     "intermediates/sidle/dbextract/{region}_kmer-map.qza",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_dbextract/xdgconfig"
-export MPLCONFIGDIR="work/sidle_dbextract/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_dbextract/numbacache"
-mkdir -p work/sidle_dbextract intermediates/sidle/dbextract
-cp {input[0]} work/sidle_dbextract/db_filtered_sequences.qza
-IDX=$(awk -F, -v r="{region}" '{ for (i=1;i<=NF;i++) { gsub(/^[ \t]+|[ \t]+$/, "", $i); if ($i == r) { print i; exit } } }' <<< "{config.sidle_regions}")
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_dbextract/{region}"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle/dbextract
+for f in {output}; do rm -rf "$ROOT/$f"; done
+cp {input[0]} "$WRK/db_filtered_sequences.qza"
+IDX=$(awk -F, -v r="{region}" '{ for (i=1;i<=NF;i++) { gsub(/^[ 	]+|[ 	]+$/, "", $i); if ($i == r) { print i; exit } } }' <<< "{config.sidle_regions}")
+if [ -z "$IDX" ]; then echo "SIDLE: region {region} not found in sidle_regions" >&2; exit 1; fi
 LEN=$(cut -d, -f"$IDX" <<< "{config.sidle_trim_lengths}" | tr -d ' ')
 FW=$(cut -d, -f"$IDX" <<< "{config.sidle_fw_primers}" | tr -d ' ')
 RV=$(cut -d, -f"$IDX" <<< "{config.sidle_rv_primers}" | tr -d ' ')
 if [ -z "$LEN" ] || [ -z "$FW" ] || [ -z "$RV" ]; then echo "SIDLE: missing trim length or primers for region {region}" >&2; exit 1; fi
-cd work/sidle_dbextract
+case "$LEN" in *[!0-9]*) echo "SIDLE: non-numeric trim length for region {region}: '$LEN'" >&2; exit 1 ;; esac
+cd "$WRK"
 qiime feature-classifier extract-reads --p-n-jobs {threads} --i-sequences db_filtered_sequences.qza --p-f-primer "$FW" --p-r-primer "$RV" --o-reads db_{region}.qza
+[ -s db_{region}.qza ] || { echo "ERROR: extract-reads missing/empty for {region}" >&2; exit 1; }
 qiime sidle prepare-extracted-region --p-n-workers {threads} --i-sequences db_{region}.qza --p-region "{region}" --p-fwd-primer "$FW" --p-rev-primer "$RV" --p-trim-length "$LEN" --o-collapsed-kmers {region}_kmers.qza --o-kmer-map {region}_kmer-map.qza
-cp {region}_kmers.qza {region}_kmer-map.qza "$OLDPWD/intermediates/sidle/dbextract/"
+[ -s {region}_kmers.qza ] && [ -s {region}_kmer-map.qza ] || { echo "ERROR: prepare-extracted-region outputs missing/empty for {region}" >&2; exit 1; }
+mv {region}_kmers.qza {region}_kmer-map.qza "$ROOT/intermediates/sidle/dbextract/"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle", "reference"]
 
@@ -3555,14 +4289,31 @@ input = [
 ]
 output = ["intermediates/sidle/align/{region}_align-map.qza"]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_align/xdgconfig"
-export MPLCONFIGDIR="work/sidle_align/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_align/numbacache"
-mkdir -p work/sidle_align intermediates/sidle/align
-cp {input[0]} {input[1]} work/sidle_align/
-cd work/sidle_align
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_align/{region}"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle/align
+for f in {output}; do rm -rf "$ROOT/$f"; done
+cp {input[0]} {input[1]} "$WRK/"
+cd "$WRK"
 qiime sidle align-regional-kmers --p-n-workers {threads} --i-kmers {region}_kmers.qza --i-rep-seq {region}_rep-seqs.qza --p-region "{region}" --o-regional-alignment {region}_align-map.qza
-cp {region}_align-map.qza "$OLDPWD/intermediates/sidle/align/"
+[ -s {region}_align-map.qza ] || { echo "ERROR: align-regional-kmers output missing/empty for {region}" >&2; exit 1; }
+mv {region}_align-map.qza "$ROOT/intermediates/sidle/align/"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle"]
 
@@ -3595,25 +4346,44 @@ output = [
     "intermediates/sidle/reconstruction_summary.qza",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_dbrecon/xdgconfig"
-export MPLCONFIGDIR="work/sidle_dbrecon/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_dbrecon/numbacache"
-mkdir -p work/sidle_dbrecon intermediates/sidle
-cd work/sidle_dbrecon
-mapfile -t ALLIN < <(printf '%s\n' {input})
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_dbrecon"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle
+for f in {output}; do rm -rf "$ROOT/$f"; done
+ALLIN=()
+while IFS= read -r _line; do ALLIN+=("$_line"); done < <(printf '%s\n' {input})
 read -ra REGIONS <<< "$(tr ',' ' ' <<< "{config.sidle_regions}")"
 N=${#REGIONS[@]}
+if [ "${#ALLIN[@]}" -ne $((2 * N)) ]; then echo "SIDLE: expected $((2 * N)) kmer/alignment maps, got ${#ALLIN[@]}" >&2; exit 1; fi
 DBIN=""
 for ((i=0; i<N; i++)); do
     KMAP=${ALLIN[$i]}
     AMAP=${ALLIN[$((N+i))]}
-    DBIN="$DBIN --p-region ${REGIONS[$i]} --i-kmer-map $KMAP --i-regional-alignment $AMAP"
+    DBIN="$DBIN --p-region ${REGIONS[$i]} --i-kmer-map $ROOT/$KMAP --i-regional-alignment $ROOT/$AMAP"
 done
+cd "$WRK"
 qiime sidle reconstruct-database --p-n-workers {threads} $DBIN --o-database-map reconstruction_map.qza --o-database-summary reconstruction_summary.qza
+[ -s reconstruction_map.qza ] && [ -s reconstruction_summary.qza ] || { echo "ERROR: reconstruct-database outputs missing/empty" >&2; exit 1; }
 qiime metadata tabulate --m-input-file reconstruction_summary.qza --o-visualization reconstruction_summary.qzv
 mkdir -p exported_map
 qiime tools export --input-path reconstruction_map.qza --output-path exported_map
-cp reconstruction_map.qza reconstruction_summary.qza "$OLDPWD/intermediates/sidle/"
+mv reconstruction_map.qza reconstruction_summary.qza "$ROOT/intermediates/sidle/"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle"]
 
@@ -3648,34 +4418,56 @@ output = [
     "intermediates/sidle/reconstructed_feature-table.tsv",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_tablerecon/xdgconfig"
-export MPLCONFIGDIR="work/sidle_tablerecon/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_tablerecon/numbacache"
-mkdir -p work/sidle_tablerecon intermediates/sidle
-cd work/sidle_tablerecon
-mapfile -t ALLIN < <(printf '%s\n' {input})
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_tablerecon"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle
+for f in {output}; do rm -rf "$ROOT/$f"; done
+ALLIN=()
+while IFS= read -r _line; do ALLIN+=("$_line"); done < <(printf '%s\n' {input})
+N=$(( (${#ALLIN[@]} - 2) / 2 ))
+if [ "$N" -lt 1 ] || [ $((2 * N + 2)) -ne "${#ALLIN[@]}" ]; then echo "SIDLE: unexpected table reconstruction input count ${#ALLIN[@]}" >&2; exit 1; fi
 MAP=${ALLIN[0]}
 SUMMARY=${ALLIN[1]}
-N=$(( (${#ALLIN[@]} - 2) / 2 ))
 TABLES=("${ALLIN[@]:2:N}")
 AMAPS=("${ALLIN[@]:2+N:N}")
-cp "$MAP" reconstruction_map.qza
-cp "$SUMMARY" reconstruction_summary.qza
-for t in "${TABLES[@]}"; do cp "$t" .; done
-for a in "${AMAPS[@]}"; do cp "$a" .; done
-sh "$OLDPWD/scripts/sidle_prefilter_tablerecon.sh" "{config.sidle_min_counts}" "${TABLES[@]##*/}"
+cp "$ROOT/$MAP" "$ROOT/$SUMMARY" "$WRK/"
+for t in "${TABLES[@]}"; do cp "$ROOT/$t" "$WRK/"; done
+for a in "${AMAPS[@]}"; do cp "$ROOT/$a" "$WRK/"; done
+cd "$WRK"
+sh "$ROOT/scripts/sidle_prefilter_tablerecon.sh" "{config.sidle_min_counts}" "${TABLES[@]##*/}"
 read -ra REGIONS <<< "$(tr ',' ' ' <<< "{config.sidle_regions}")"
 REGION_INPUT=""
 for ((i=0; i<N; i++)); do
-    REGION_INPUT="$REGION_INPUT --p-region ${REGIONS[$i]} --i-regional-alignment ${AMAPS[$i]##*/} --i-regional-table ${TABLES[$i]##*/}.filtered.qza"
+    TABLE_BASE="${TABLES[$i]##*/}"
+    TABLE_BASE="${TABLE_BASE%.qza}"
+    REGION_INPUT="$REGION_INPUT --p-region ${REGIONS[$i]} --i-regional-alignment ${AMAPS[$i]##*/} --i-regional-table ${TABLE_BASE}.filtered.qza"
 done
 qiime sidle reconstruct-counts --p-n-workers {threads} $REGION_INPUT --i-database-map reconstruction_map.qza --i-database-summary reconstruction_summary.qza --o-reconstructed-table reconstruction_table.qza
-qiime feature-table summarize --i-table reconstruction_table.qza --m-metadata-file {config.metadata_file} --o-visualization reconstructed_table.qzv || true
+[ -s reconstruction_table.qza ] || { echo "ERROR: reconstruct-counts output missing/empty" >&2; exit 1; }
+qiime feature-table summarize --i-table reconstruction_table.qza --m-metadata-file "$ROOT/{config.metadata_file}" --o-visualization reconstructed_table.qzv
 mkdir -p exported_table
 qiime tools export --input-path reconstruction_table.qza --output-path exported_table
+[ -s exported_table/feature-table.biom ] || { echo "ERROR: reconstructed feature table export missing/empty" >&2; exit 1; }
 biom convert -i exported_table/feature-table.biom -o reconstructed_feature-table.tsv --to-tsv
-cp exported_table/feature-table.biom "$OLDPWD/intermediates/sidle/reconstructed_feature-table.biom"
-cp reconstructed_feature-table.tsv "$OLDPWD/intermediates/sidle/reconstructed_feature-table.tsv"
+[ -s reconstructed_feature-table.tsv ] || { echo "ERROR: reconstructed feature table tsv missing/empty" >&2; exit 1; }
+mv exported_table/feature-table.biom "$ROOT/intermediates/sidle/reconstructed_feature-table.biom"
+mv reconstructed_feature-table.tsv "$ROOT/intermediates/sidle/reconstructed_feature-table.tsv"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle"]
 
@@ -3701,16 +4493,34 @@ input = [
 ]
 output = ["intermediates/sidle/reconstruction_taxonomy.tsv"]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_taxrecon/xdgconfig"
-export MPLCONFIGDIR="work/sidle_taxrecon/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_taxrecon/numbacache"
-mkdir -p work/sidle_taxrecon intermediates/sidle
-cp {input[0]} {input[1]} work/sidle_taxrecon/
-cd work/sidle_taxrecon
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_taxrecon"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle
+for f in {output}; do rm -rf "$ROOT/$f"; done
+cp {input[0]} {input[1]} "$WRK/"
+cd "$WRK"
 qiime sidle reconstruct-taxonomy --i-reconstruction-map reconstruction_map.qza --i-taxonomy db_taxonomy.qza --o-reconstructed-taxonomy reconstruction_taxonomy.qza
+[ -s reconstruction_taxonomy.qza ] || { echo "ERROR: reconstruct-taxonomy output missing/empty" >&2; exit 1; }
 mkdir -p exported_tax
 qiime tools export --input-path reconstruction_taxonomy.qza --output-path exported_tax
-cp exported_tax/taxonomy.tsv "$OLDPWD/intermediates/sidle/reconstruction_taxonomy.tsv"
+[ -s exported_tax/taxonomy.tsv ] || { echo "ERROR: reconstructed taxonomy export missing/empty" >&2; exit 1; }
+mv exported_tax/taxonomy.tsv "$ROOT/intermediates/sidle/reconstruction_taxonomy.tsv"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle"]
 
@@ -3740,9 +4550,27 @@ output = [
     "results/sidle/reconstructed_merged.tsv",
 ]
 shell = '''
-mkdir -p work/sidle_filttax results/sidle
-cd work/sidle_filttax
-Rscript "$OLDPWD/scripts/sidle_filttax.R" {input[0]} {input[1]} "$OLDPWD/results/sidle/reconstructed_taxonomy.tsv" "$OLDPWD/results/sidle/reconstructed_merged.tsv"
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_filttax"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" results/sidle
+for f in {output}; do rm -rf "$ROOT/$f"; done
+Rscript "$ROOT/scripts/sidle_filttax.R" {input[0]} {input[1]} {output[0]} {output[1]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle", "taxonomy"]
 
@@ -3769,16 +4597,34 @@ input = [
 ]
 output = ["results/sidle/reconstructed_fragments.fasta"]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_seqrecon/xdgconfig"
-export MPLCONFIGDIR="work/sidle_seqrecon/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_seqrecon/numbacache"
-mkdir -p work/sidle_seqrecon results/sidle
-cp {input[0]} {input[1]} {input[2]} work/sidle_seqrecon/
-cd work/sidle_seqrecon
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_seqrecon"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" results/sidle
+for f in {output}; do rm -rf "$ROOT/$f"; done
+cp {input[0]} {input[1]} {input[2]} "$WRK/"
+cd "$WRK"
 qiime sidle reconstruct-fragment-rep-seqs --i-reconstruction-map reconstruction_map.qza --i-reconstruction-summary reconstruction_summary.qza --i-aligned-sequences db_alignedsequences.qza --o-representative-fragments reconstruction_fragments.qza
+[ -s reconstruction_fragments.qza ] || { echo "ERROR: reconstruct-fragment-rep-seqs output missing/empty" >&2; exit 1; }
 mkdir -p exported_seqs
 qiime tools export --input-path reconstruction_fragments.qza --output-path exported_seqs
-cp exported_seqs/dna-sequences.fasta "$OLDPWD/results/sidle/reconstructed_fragments.fasta"
+[ -s exported_seqs/dna-sequences.fasta ] || { echo "ERROR: reconstructed fragments export missing/empty" >&2; exit 1; }
+mv exported_seqs/dna-sequences.fasta "$ROOT/results/sidle/reconstructed_fragments.fasta"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle"]
 
@@ -3808,18 +4654,36 @@ output = [
     "results/sidle/reconstructed_tree.nwk",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/sidle_treerecon/xdgconfig"
-export MPLCONFIGDIR="work/sidle_treerecon/mplconfigdir"
-export NUMBA_CACHE_DIR="work/sidle_treerecon/numbacache"
-mkdir -p work/sidle_treerecon results/sidle
-cp {input[0]} work/sidle_treerecon/reconstructed_fragments.fasta
-cp {input[1]} work/sidle_treerecon/ref_db_tree.qza
-cd work/sidle_treerecon
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+WRK="work/sidle_treerecon"
+rm -rf "$WRK"
+export XDG_CONFIG_HOME="$ROOT/$WRK/xdgconfig"
+export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
+mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" results/sidle
+for f in {output}; do rm -rf "$ROOT/$f"; done
+cp {input[0]} "$WRK/reconstructed_fragments.fasta"
+cp {input[1]} "$WRK/ref_db_tree.qza"
+cd "$WRK"
 qiime fragment-insertion sepp --p-threads {threads} --i-representative-sequences reconstructed_fragments.fasta --i-reference-database ref_db_tree.qza --o-tree reconstructed_tree.qza --o-placements reconstruction_placements.qza
+[ -s reconstructed_tree.qza ] || { echo "ERROR: SEPP tree output missing/empty" >&2; exit 1; }
 mkdir -p exported_tree
 qiime tools export --input-path reconstructed_tree.qza --output-path exported_tree
-cp exported_tree/tree.nwk "$OLDPWD/results/sidle/reconstructed_tree.nwk"
-cp reconstructed_tree.qza "$OLDPWD/results/sidle/reconstructed_tree.qza"
+[ -s exported_tree/tree.nwk ] || { echo "ERROR: SEPP tree export missing/empty" >&2; exit 1; }
+mv exported_tree/tree.nwk "$ROOT/results/sidle/reconstructed_tree.nwk"
+mv reconstructed_tree.qza "$ROOT/results/sidle/reconstructed_tree.qza"
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["sidle", "tree"]
 
@@ -3853,16 +4717,33 @@ output = [
     "intermediates/qiime2/table.qza",
 ]
 shell = '''
-export XDG_CONFIG_HOME="work/qiime2_intax_sidle/xdgconfig"
-export MPLCONFIGDIR="work/qiime2_intax_sidle/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_intax_sidle/numbacache"
-mkdir -p work/qiime2_intax_sidle
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_intax_sidle
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_intax_sidle/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_intax_sidle/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_intax_sidle/numbacache"
+mkdir -p work/qiime2_intax_sidle/xdgconfig work/qiime2_intax_sidle/mplconfigdir work/qiime2_intax_sidle/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 cp {input[0]} work/qiime2_intax_sidle/sidle_taxonomy.tsv
 cp {input[1]} work/qiime2_intax_sidle/reconstructed_feature-table.biom
-cd work/qiime2_intax_sidle
-qiime tools import --type 'FeatureData[Taxonomy]' --input-path sidle_taxonomy.tsv --output-path taxonomy.qza
-qiime tools import --type 'FeatureTable[Frequency]' --input-path reconstructed_feature-table.biom --input-format BIOMV210Format --output-path table.qza
-cp taxonomy.qza table.qza "$OLDPWD/intermediates/qiime2/"
+qiime tools import --type 'FeatureData[Taxonomy]' --input-path work/qiime2_intax_sidle/sidle_taxonomy.tsv --output-path work/qiime2_intax_sidle/taxonomy.qza
+[ -s work/qiime2_intax_sidle/taxonomy.qza ] || { echo "ERROR: SIDLE taxonomy import missing/empty" >&2; exit 1; }
+qiime tools import --type 'FeatureTable[Frequency]' --input-path work/qiime2_intax_sidle/reconstructed_feature-table.biom --input-format BIOMV210Format --output-path work/qiime2_intax_sidle/table.qza
+[ -s work/qiime2_intax_sidle/table.qza ] || { echo "ERROR: SIDLE table import missing/empty" >&2; exit 1; }
+mv work/qiime2_intax_sidle/taxonomy.qza {output[0]}
+mv work/qiime2_intax_sidle/table.qza {output[1]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "sidle"]
 
@@ -3885,10 +4766,26 @@ when = "config.sidle_ref_tax_custom != \"\" && config.sidle_ref_aln_custom != \"
 input = ["results/sidle/reconstructed_tree.nwk"]
 output = ["intermediates/qiime2/rooted-tree.qza"]
 shell = '''
-export MPLCONFIGDIR="work/qiime2_intree_sidle/mplconfigdir"
-export NUMBA_CACHE_DIR="work/qiime2_intree_sidle/numbacache"
-mkdir -p work/qiime2_intree_sidle
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
+trap cleanup_outputs EXIT
+rm -rf work/qiime2_intree_sidle
+export XDG_CONFIG_HOME="$ROOT/work/qiime2_intree_sidle/xdgconfig"
+export MPLCONFIGDIR="$ROOT/work/qiime2_intree_sidle/mplconfigdir"
+export NUMBA_CACHE_DIR="$ROOT/work/qiime2_intree_sidle/numbacache"
+mkdir -p work/qiime2_intree_sidle/xdgconfig work/qiime2_intree_sidle/mplconfigdir work/qiime2_intree_sidle/numbacache intermediates/qiime2
+for f in {output}; do rm -rf "$ROOT/$f"; done
 qiime tools import --type 'Phylogeny[Rooted]' --input-path {input[0]} --output-path {output[0]}
+for f in {output}; do
+    if [ -d "$ROOT/$f" ]; then
+        [ -n "$(ls -A "$ROOT/$f")" ] || { echo "ERROR: empty output directory: $f" >&2; exit 1; }
+    else
+        [ -s "$ROOT/$f" ] || { echo "ERROR: missing or empty output: $f" >&2; exit 1; }
+    fi
+done
+PUBLISH_OK=1
 '''
 tags = ["qiime2", "sidle", "diversity"]
 

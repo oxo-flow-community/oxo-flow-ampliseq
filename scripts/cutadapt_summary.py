@@ -30,6 +30,27 @@ columns = [
     "cutadapt_passing_filters_percent",
 ]
 
+# --- Sample-key normalization -------------------------------------
+# cutadapt logs the -o path (e.g. work/cutadapt/sample.one.basic_1.fastq.gz).
+# Strip only the known output suffix so sample names containing dots keep
+# their full identity and match merge_stats.R's sample keys.  Splitting on
+# the first "." truncated dotted names (sample.one -> sample).
+_SUFFIX_RES = (
+    re.compile(r"\.(?:basic|trimmed)_[12](?:\.trim)?\.fastq\.gz$"),
+    re.compile(r"[._][12]\.fastq\.gz$"),
+    re.compile(r"\.fastq\.gz$"),
+)
+
+
+def sample_name(path):
+    base = os.path.basename(path)
+    for pattern in _SUFFIX_RES:
+        stripped = pattern.sub("", base)
+        if stripped != base:
+            return stripped
+    return base
+
+
 # --- Search each file using regex ---#
 print("\t".join(columns))
 for FILE in argv[2:]:
@@ -43,10 +64,11 @@ for FILE in argv[2:]:
             else:
                 results.append("")
 
-        # modify sample names (all before ".")
-        # keep only the basename first: paths like "work/cutadapt/S1.basic_1.fastq.gz"
-        # must yield the same key as merge_stats.R's sample names ("S1")
-        results[0] = os.path.basename(results[0]).split(".", 1)[0]
+        # Normalize the sample key: paths like
+        # "work/cutadapt/sample.one.basic_1.fastq.gz" and
+        # "data/sample.one.trimmed_1.fastq.gz" both yield "sample.one",
+        # the same key merge_stats.R uses.
+        results[0] = sample_name(results[0]) if results[0] else ""
 
         # output per file
         print("\t".join(results))

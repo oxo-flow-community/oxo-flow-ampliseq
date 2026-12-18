@@ -17,13 +17,21 @@ otu_tsv  <- args[3]
 sam_tsv  <- args[4]
 tree     <- args[5]
 
+.script_dir <- local({
+    f <- grep("^--file=", commandArgs(FALSE), value = TRUE)
+    if (length(f)) dirname(normalizePath(sub("^--file=", "", f[1]))) else getwd()
+})
+source(file.path(.script_dir, "rank_columns.R"))
+
 suppressPackageStartupMessages(library(phyloseq))
 
 otu_df  <- read.table(otu_tsv, sep="\t", header=TRUE, row.names=1)
 tax_df  <- read.table(tax_tsv, sep="\t", header=TRUE, row.names=1, comment.char = "")
-# upstream 3.1.0 #1042: per-rank confidences and the source classifier and database
-# are not ranks, and phyloseq treats every column as one
-tax_df  <- tax_df[, !grepl("_confidence$", colnames(tax_df)) & !colnames(tax_df) %in% c("classifier", "database"), drop=FALSE]
+# upstream 3.1.0 #1042: per-rank confidences and the source classifier and
+# database are not ranks, and phyloseq treats every column as one.  The
+# addSpecies exact-match column (_exact), the bare confidence column and the
+# sequence/identifier columns are likewise not ranks; drop all of them.
+tax_df  <- drop_non_rank_columns(tax_df)
 otu_mat <- as.matrix(otu_df)
 storage.mode(otu_mat) <- "integer"   # upstream 3.1.0 #1038
 tax_mat <- as.matrix(tax_df)
