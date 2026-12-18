@@ -112,6 +112,14 @@ rm -f .tmp.oxoflow
 echo "==> branch-flip: SIDLE multi-region OTU picking"
 OXO="$OXO" ./test/sidle_test.sh
 
+echo "==> engine plan matrix (readthrough/QIIME2/skip flags)"
+OXO="$OXO" "$PY" test/test_engine_plan.py
+
+echo "==> executed behavior tests (scripts + rule shells)"
+"$PY" test/test_behavior.py
+"$PY" test/test_rule_shells.py
+"$PY" test/test_qiime2_sidle_shells.py
+
 echo "==> offline stub tests (no network, no engine)"
 bash test/offline_test.sh
 

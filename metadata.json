@@ -12,7 +12,7 @@
     "license": "MIT"
   },
   "created": "2026-08-15",
-  "updated": "2026-12-18",
+  "updated": "2026-12-19",
   "domain": "amplicon",
   "tags": [
     "amplicon",
@@ -165,7 +165,7 @@
   ],
   "description": "Amplicon sequencing analysis (16S/ITS) that takes raw paired-end reads through FastQC quality control, cutadapt primer trimming (incl. the illumina_pe_readthrough (upstream 3.0.0 rename of illumina_pe_its) read-through pass), DADA2 denoising (quality profiles, filterAndTrim, learnErrors, denoise, chimera removal, read tracking, optional multi-run merge), taxonomy assignment against the SBDI-GTDB reference (or the ITS-cut length-filtered branch) plus alternative classification chains (phylogenetic placement of the PPLACE tree pair, Kraken2, SINTAX and VSEARCH LCA — each feeding the QIIME2 taxonomy slot, phyloseq/TreeSummarizedExperiment objects and the summary report), multi-region OTU picking via the SIDLE workflow over a custom full-length reference (per-region trim/extract/align + database/count/taxonomy/fragment reconstruction and optional SEPP tree insertion, replacing the DADA2 table and QIIME2 taxonomy/tree downstream), a QIIME2 taxa barplot over sample metadata, optional QIIME2 downstream analyses (phylogenetic tree — replaced by the grafted placement tree on the PPLACE branch —, alpha/beta diversity, abundance table exports, ANCOM/ANCOM-BC/ANCOM-BC2, classifier training/prediction), optional PICRUSt2 functional predictions, an overall summary table and a MultiQC report. Optional post-analysis branches cover the SBDI Sweden biodiversity submission export (event/dna/emof/asv-table/annotation tables), phyloseq and TreeSummarizedExperiment R objects per classification tool, and an Rmd-based HTML summary report (results/summary_report/summary_report.html) that aggregates QC plots, DADA2 stats, taxonomy references and the optional branch artifacts into one self-contained document.",
   "installation": {
-    "engine": "oxo-flow >= 0.17.0",
+    "engine": "oxo-flow >= 0.36.1",
     "toolchain": "conda environments (envs/*.yaml); system-backend curl for download_taxonomy_db",
     "requirements": [
       "raw paired-end FASTQ reads per sample (raw/<sample>_R1.fastq.gz / _R2.fastq.gz) plus a sample groups file (default test/fixtures/groups.tsv)",

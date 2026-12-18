@@ -18,6 +18,12 @@ otu_tsv  <- args[3]
 sam_tsv  <- args[4]
 tree     <- args[5]
 
+.script_dir <- local({
+    f <- grep("^--file=", commandArgs(FALSE), value = TRUE)
+    if (length(f)) dirname(normalizePath(sub("^--file=", "", f[1]))) else getwd()
+})
+source(file.path(.script_dir, "rank_columns.R"))
+
 suppressPackageStartupMessages(library(TreeSummarizedExperiment))
 
 # Read otu table. It must be in a SimpleList as a matrix where rows
@@ -28,8 +34,11 @@ storage.mode(otu_mat) <- "integer"   # upstream 3.1.0 #1038
 assays <- SimpleList(counts = otu_mat)
 # Read taxonomy table. Correct format for it is DataFrame.
 taxonomy_table  <- read.table(tax_tsv, sep="\t", header=TRUE, row.names=1, comment.char = "")
-# upstream 3.1.0 #1042: per-rank confidences and the source classifier and database are not ranks
-taxonomy_table  <- taxonomy_table[, !grepl("_confidence$", colnames(taxonomy_table)) & !colnames(taxonomy_table) %in% c("classifier", "database"), drop=FALSE]
+# upstream 3.1.0 #1042: per-rank confidences and the source classifier and
+# database are not ranks; _exact/_confidence/confidence columns are not
+# ranks either.  Keep sequence here: it is moved to the referenceSeq slot
+# below when present.
+taxonomy_table  <- drop_non_rank_columns(taxonomy_table, keep_sequence = TRUE)
 taxonomy_table <- DataFrame(taxonomy_table)
 
 # Match rownames between taxonomy table and abundance matrix.
