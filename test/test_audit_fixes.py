@@ -69,8 +69,8 @@ def install_stub_dada2(tmp, rscript):
 TRACK_FIXTURE_R = r'''
 args <- commandArgs(trailingOnly = TRUE)
 outdir <- args[1]
-single <- length(args) > 1 && args[2] == "single"
-if (single) {
+mode <- if (length(args) > 1) args[2] else "multi"
+if (mode == "single") {
   ft <- data.frame(reads.in = 100, reads.out = 80,
                    ID = "sample.one.trimmed_1.trim.fastq.gz", stringsAsFactors = FALSE)
   write.table(ft, file = file.path(outdir, "sample.one.filter_stats.tsv"),
@@ -81,6 +81,28 @@ if (single) {
   mergers <- data.frame(sequence = "A", abundance = 40, accept = TRUE)
   pre <- matrix(c(100, 0), nrow = 1, dimnames = list(nms, c("A", "C")))
   post <- matrix(c(20, 10), nrow = 1, dimnames = list(nms, c("A", "C")))
+} else if (mode == "order") {
+  # Natural filter-file sort order (S1, S10) differs from the ASV-table /
+  # config order (S10, S1); labels must follow the reordered rows.
+  ft1 <- data.frame(reads.in = 40, reads.out = 35,
+                    ID = "S1.trimmed_1.trim.fastq.gz", stringsAsFactors = FALSE)
+  ft10 <- data.frame(reads.in = 100, reads.out = 80,
+                     ID = "S10.trimmed_1.trim.fastq.gz", stringsAsFactors = FALSE)
+  write.table(ft1, file = file.path(outdir, "S1.filter_stats.tsv"),
+              sep = "\t", row.names = FALSE, quote = FALSE)
+  write.table(ft10, file = file.path(outdir, "S10.filter_stats.tsv"),
+              sep = "\t", row.names = FALSE, quote = FALSE)
+  nms <- c("S10_1.filt.fastq.gz", "S1_1.filt.fastq.gz")
+  dadaFs <- lapply(c(75, 35), function(v) data.frame(sequence = "A", abundance = v))
+  names(dadaFs) <- nms
+  dadaRs <- lapply(c(72, 32), function(v) data.frame(sequence = "A", abundance = v))
+  names(dadaRs) <- sub("_1\\.filt", "_2.filt", nms)
+  mergers <- lapply(c(68, 28), function(v) data.frame(sequence = "A", abundance = v, accept = TRUE))
+  names(mergers) <- nms
+  pre <- matrix(c(90, 30, 40, 10), nrow = 2, byrow = TRUE,
+                dimnames = list(nms, c("A", "C")))
+  post <- matrix(c(50, 20, 20, 10), nrow = 2, byrow = TRUE,
+                 dimnames = list(nms, c("A", "C")))
 } else {
   ids <- c("sample.one.trimmed_1.trim.fastq.gz", "sample.two_1.fastq.gz",
            "S1.trimmed_1.trim.fastq.gz", "S10.trimmed_1.trim.fastq.gz")
@@ -279,6 +301,48 @@ class AuditFixTests(unittest.TestCase):
             self.assertEqual(rows[0]["nonchim"], "30")
             self.assertEqual(rows[0]["denoisedF"], "50")
             self.assertEqual(rows[0]["merged"], "40")
+
+            # differing sort orders: filter-stats files sort S1,S10 while
+            # the ASV table/config order is S10,S1. Labels and counts must
+            # stay attached to the right sample in the reordered rows.
+            order_dir = os.path.join(tmp, "order")
+            os.makedirs(order_dir)
+            rc, so, se = run_cmd([self.rscript, fixture_r, order_dir, "order"])
+            self.assertEqual(rc, 0, se)
+            rc, so, se, stats_out = self._run_track(tmp, order_dir, "order")
+            self.assertEqual(rc, 0, se)
+            with open(stats_out) as fh:
+                rows = list(csv.DictReader(fh, delimiter="\t"))
+            self.assertEqual([r["sample"] for r in rows], ["S1", "S10"])
+            self.assertEqual([r["DADA2_input"] for r in rows], ["40", "100"])
+            self.assertEqual([r["filtered"] for r in rows], ["35", "80"])
+            self.assertEqual([r["denoisedF"] for r in rows], ["35", "75"])
+            self.assertEqual([r["denoisedR"] for r in rows], ["32", "72"])
+            self.assertEqual([r["denoisedPairs"] for r in rows], ["28", "68"])
+            self.assertEqual([r["merged"] for r in rows], ["28", "68"])
+            self.assertEqual([r["nonchim"] for r in rows], ["30", "70"])
+
+            # mutation: labelling with sample_keys (ASVtable order) instead
+            # of the reordered track rows must be caught by this fixture.
+            mut3 = os.path.join(tmp, "mut3")
+            os.makedirs(mut3)
+            shutil.copy(os.path.join(REPO, "scripts", "dada2_stats_helpers.R"), mut3)
+            with open(os.path.join(REPO, "scripts", "dada2_track_stats.R")) as fh:
+                src = fh.read()
+            old_line = "track <- cbind(sample = rownames(track), track)"
+            new_line = "track <- cbind(sample = sample_keys, track)"
+            mutated = src.replace(old_line, new_line)
+            self.assertNotEqual(mutated, src)
+            with open(os.path.join(mut3, "dada2_track_stats.R"), "w") as fh:
+                fh.write(mutated)
+            rc, so, se, stats_out = self._run_track(tmp, order_dir, "mut3", script_dir=mut3)
+            self.assertEqual(rc, 0, se)
+            with open(stats_out) as fh:
+                rows = list(csv.DictReader(fh, delimiter="\t"))
+            self.assertEqual([r["sample"] for r in rows], ["S10", "S1"])
+            self.assertEqual(rows[0]["sample"], "S10")
+            self.assertEqual(rows[0]["nonchim"], "30",
+                             "mutation did not mislabel S1's counts as S10")
         finally:
             shutil.rmtree(tmp)
 

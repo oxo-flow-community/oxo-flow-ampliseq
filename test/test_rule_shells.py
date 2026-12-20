@@ -349,6 +349,23 @@ class RuleShellTests(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(bad["root"], rel)), rel)
         self.assertEqual(os.listdir(scratch), [])
 
+        # truncated gzip input fails the inner integrity check and rule trap
+        trunc = self.run_rule(
+            "format_taxonomy", extra_env={"TMPDIR": scratch},
+            contents={
+                "intermediates/dada2/db/64711203.fna.gz": assign_gz[:-4],
+                "intermediates/dada2/db/64711218.fna.gz": species_gz,
+            },
+            workspace_files={
+                "intermediates/dada2/assignTaxonomy.fna": "STALE\n",
+            },
+        )
+        self.assertNotEqual(trunc["rc"], 0)
+        self.assertIn("corrupt or truncated gzip", trunc["err"])
+        for rel in trunc["outputs"]:
+            self.assertFalse(os.path.exists(os.path.join(trunc["root"], rel)), rel)
+        self.assertEqual(os.listdir(scratch), [])
+
     def test_multiqc_strict_scratch_and_stale_cleanup(self):
         scratch = tempfile.mkdtemp(prefix="oxo-tmpdir-multiqc-")
         self.addCleanup(shutil.rmtree, scratch)
@@ -428,6 +445,7 @@ class RuleShellTests(unittest.TestCase):
         }
         res = self.run_rule("dada2_taxonomy_its", cfg=cfg, contents=contents)
         self.assertEqual(res["rc"], 0, res["err"] + res["out"])
+        self.assertIn("trap cleanup EXIT", res["shell"])
         self.assertNotIn("python3", res["log"])
         self.assertEqual(res["log"].count("add_full_sequence_to_taxfile.R"), 2)
         for rel in res["outputs"]:

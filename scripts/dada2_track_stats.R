@@ -170,6 +170,12 @@ if (ncol(track) != 7L) {
 }
 colnames(track) <- c("DADA2_input", "filtered", "denoisedF", "denoisedR",
                      "denoisedPairs", "merged", "nonchim")
-track <- cbind(sample = sample_keys, track)
+# The sample labels must follow track's row order (filter_and_trim order,
+# which differs from the ASV-table order when the two inputs sort
+# differently, e.g. config order S10/S1 vs sorted filter files S1/S10).
+if (is.null(rownames(track)) || length(rownames(track)) != nrow(track)) {
+    stop("dada2_track_stats.R: missing sample labels for track rows")
+}
+track <- cbind(sample = rownames(track), track)
 write.table(track, file = stats_out, sep = "\t", row.names = FALSE,
             quote = FALSE, na = "")

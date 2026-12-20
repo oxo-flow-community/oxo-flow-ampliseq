@@ -1133,6 +1133,16 @@ output = [
 ]
 shell = '''
 set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -f "$ROOT/{output[0]}" "$ROOT/{output[1]}" "$ROOT/{output[2]}" "$ROOT/{output[3]}"
+    fi
+    return "$status"
+}
+trap cleanup EXIT
 rm -f {output[0]} {output[1]} {output[2]} {output[3]}
 bash scripts/run_chunked_taxonomy.sh {input[0]} ASV_ITS_seqs work/dada2_taxonomy_its .ASV_ITS_tax.sbdi-gtdb_R11-RS232-1 {input[2]} {input[3]} "{config.dada_assign_taxlevels}" {config.seed} {threads} {config.dada_min_boot} {config.dada_taxonomy_rc} {config.dada_addspecies_allowmultiple} {config.dada_assign_chunksize} work/dada2_taxonomy_its/ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.tsv work/dada2_taxonomy_its/ASV_ITS_tax_species.sbdi-gtdb_R11-RS232-1.tsv
 mkdir -p results/dada2 results/dada2/args
@@ -1158,6 +1168,7 @@ mv -f work/dada2_taxonomy_its/publish_ASV_tax_species.tsv {output[1]}
 mv -f work/dada2_taxonomy_its/publish_assign_args.txt {output[2]}
 mv -f work/dada2_taxonomy_its/publish_species_args.txt {output[3]}
 [ -s {output[0]} ] && [ -s {output[1]} ] && [ -s {output[2]} ] && [ -s {output[3]} ] || { echo "ERROR: published ITS taxonomy outputs missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["dada2", "taxonomy", "its"]
 
