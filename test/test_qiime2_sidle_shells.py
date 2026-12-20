@@ -175,9 +175,29 @@ class Qiime2SidleShellTests(unittest.TestCase):
                                     workspace_files=self.q2_workspace_files())
                 self.assertEqual(res["rc"], 0, res["err"])
                 self.assertIn("WARNING: no suitable metadata", res["err"])
+                self.assertNotIn("qiime ", res["log"],
+                                 "empty-category branch must not call qiime")
+                # The engine validates that every declared output exists;
+                # the empty-category branch emits explicit warning
+                # artifacts instead of exiting 0 with no outputs.
                 for rel in res["outputs"]:
-                    self.assertFalse(os.path.exists(os.path.join(res["root"], rel)),
-                                     "warning branch left output: " + rel)
+                    path = os.path.join(res["root"], rel)
+                    if rel.endswith("/"):
+                        self.assertTrue(os.path.isdir(path), "missing dir: " + rel)
+                        warn = os.path.join(path, "WARNING.txt")
+                        self.assertTrue(os.path.isfile(warn), "missing warning: " + rel)
+                        with open(warn) as fh:
+                            self.assertIn("WARNING: no suitable metadata", fh.read())
+                    else:
+                        self.assertTrue(os.path.isfile(path), "missing placeholder: " + rel)
+                        self.assertGreater(os.path.getsize(path), 0, "empty placeholder: " + rel)
+                        with open(path) as fh:
+                            body = fh.read()
+                        self.assertIn("WARNING: no suitable metadata", body)
+                        if rel.endswith(".html"):
+                            self.assertIn("<html", body)
+                        elif rel.endswith(".svg"):
+                            self.assertIn("<svg", body)
 
     def test_qiime2_failure_stale_and_rerun(self):
         cfg = self.q2_config()

@@ -22,6 +22,7 @@ echo "==> environment guard: no container directives in tracked *.oxoflow"
 PY=${PYTHON:-python3}
 "$PY" test/check_no_container_directives.py
 "$PY" test/test_guard.py
+"$PY" test/test_env_pins.py
 
 echo "==> dry-run with default config"
 "$OXO" dry-run main.oxoflow --samples first:1 > /tmp/oxo-dryrun-$$.txt 2>&1
@@ -114,9 +115,11 @@ OXO="$OXO" ./test/sidle_test.sh
 
 echo "==> engine plan matrix (readthrough/QIIME2/skip flags)"
 OXO="$OXO" "$PY" test/test_engine_plan.py
+OXO="$OXO" "$PY" test/test_engine_runtime.py
 
 echo "==> executed behavior tests (scripts + rule shells)"
 "$PY" test/test_behavior.py
+"$PY" test/test_audit_fixes.py
 "$PY" test/test_rule_shells.py
 "$PY" test/test_qiime2_sidle_shells.py
 

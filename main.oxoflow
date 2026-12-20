@@ -215,8 +215,40 @@ description = "Rename raw data files to consistent _1/_2.fastq.gz soft-link name
 input = ["{config.raw_dir}/{sample}_R1.fastq.gz", "{config.raw_dir}/{sample}_R2.fastq.gz"]
 output = ["intermediates/renamed/{sample}_1.fastq.gz", "intermediates/renamed/{sample}_2.fastq.gz"]
 shell = '''
-[ -f "{output[0]}" ] || ln -s "$PWD/{input[0]}" "{output[0]}"
-[ -f "{output[1]}" ] || ln -s "$PWD/{input[1]}" "{output[1]}"
+set -euo pipefail
+ROOT="$PWD"
+mkdir -p "$ROOT/intermediates/renamed"
+PUBLISH_OK=0
+TMPLINK=""
+cleanup() {
+    status=$?
+    if [ -n "$TMPLINK" ]; then rm -f "$TMPLINK"; fi
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -f "$ROOT/{output[0]}" "$ROOT/{output[1]}"
+    fi
+    return "$status"
+}
+trap cleanup EXIT
+for src in "{input[0]}" "{input[1]}"; do
+    [ -f "$src" ] || { echo "ERROR: raw input missing: $src" >&2; exit 1; }
+done
+link_abs() {
+    src=$1
+    dst=$2
+    abs="$(cd "$(dirname "$src")" && pwd -P)/$(basename "$src")"
+    [ -f "$abs" ] || { echo "ERROR: raw input missing: $abs" >&2; exit 1; }
+    TMPLINK="$(mktemp "$ROOT/intermediates/renamed/.rename.XXXXXX")"
+    rm -f "$TMPLINK"
+    ln -s "$abs" "$TMPLINK"
+    mv -f "$TMPLINK" "$ROOT/$dst"
+    TMPLINK=""
+    [ -L "$ROOT/$dst" ] || { echo "ERROR: output is not a symlink: $dst" >&2; exit 1; }
+    [ -f "$ROOT/$dst" ] || { echo "ERROR: symlink target missing: $dst" >&2; exit 1; }
+    [ "$(readlink "$ROOT/$dst")" = "$abs" ] || { echo "ERROR: stale symlink target: $dst" >&2; exit 1; }
+}
+link_abs "{input[0]}" "{output[0]}"
+link_abs "{input[1]}" "{output[1]}"
+PUBLISH_OK=1
 '''
 tags = ["rename", "preprocessing"]
 
@@ -666,7 +698,9 @@ input = [
     "intermediates/dada2/{config.run_id}_1.dada.rds",
     "intermediates/dada2/{config.run_id}_2.dada.rds",
     "intermediates/dada2/{config.run_id}.mergers.rds",
-    "intermediates/dada2/{config.run_id}.seqtab.rds",
+    # post-chimera table: dada2_rmchimera writes .ASVtable.rds; the
+    # pre-chimera .seqtab.rds must NOT be used for the nonchim column
+    "intermediates/dada2/{config.run_id}.ASVtable.rds",
 ]
 expand_inputs = [
     { pattern = "intermediates/dada2/{sample}.filter_stats.tsv", variables = { sample = "config.samples_list" } },
@@ -865,14 +899,36 @@ output = [
     "results/itsx/stats.len.tsv",
 ]
 shell = '''
-mkdir -p work/filter_len_itsx
-cp {input[0]} work/filter_len_itsx/ASV_ITS_seqs.fasta
-cp {input[1]} work/filter_len_itsx/ASV_table.tsv
-cd work/filter_len_itsx
-Rscript ../../scripts/filter_len.R ASV_ITS_seqs.fasta ASV_table.tsv
-cp ASV_seqs.len.fasta "$OLDPWD/intermediates/dada2/ASV_ITS_seqs.len.fasta"
-cp ASV_table.len.tsv "$OLDPWD/intermediates/dada2/ASV_table.len.tsv"
-cp ASV_len_orig.tsv ASV_len_filt.tsv stats.len.tsv "$OLDPWD/results/itsx/"
+set -euo pipefail
+ROOT="$PWD"
+mkdir -p "$ROOT/intermediates/dada2" "$ROOT/results/itsx"
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/oxo-filter_len_itsx.XXXXXX")
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    rm -rf "$SCRATCH"
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -f "$ROOT/{output[0]}" "$ROOT/{output[1]}" "$ROOT/{output[2]}" "$ROOT/{output[3]}" "$ROOT/{output[4]}"
+    fi
+    return "$status"
+}
+trap cleanup EXIT
+rm -f "$ROOT/{output[0]}" "$ROOT/{output[1]}" "$ROOT/{output[2]}" "$ROOT/{output[3]}" "$ROOT/{output[4]}"
+cp "$ROOT/{input[0]}" "$SCRATCH/ASV_ITS_seqs.fasta"
+cp "$ROOT/{input[1]}" "$SCRATCH/ASV_table.tsv"
+(
+    cd "$SCRATCH"
+    Rscript "$ROOT/scripts/filter_len.R" ASV_ITS_seqs.fasta ASV_table.tsv
+)
+for f in ASV_seqs.len.fasta ASV_table.len.tsv ASV_len_orig.tsv ASV_len_filt.tsv stats.len.tsv; do
+    [ -s "$SCRATCH/$f" ] || { echo "ERROR: filter_len.R output missing/empty: $f" >&2; exit 1; }
+done
+mv "$SCRATCH/ASV_seqs.len.fasta" "$ROOT/{output[0]}"
+mv "$SCRATCH/ASV_table.len.tsv" "$ROOT/{output[1]}"
+mv "$SCRATCH/ASV_len_orig.tsv" "$ROOT/{output[2]}"
+mv "$SCRATCH/ASV_len_filt.tsv" "$ROOT/{output[3]}"
+mv "$SCRATCH/stats.len.tsv" "$ROOT/{output[4]}"
+PUBLISH_OK=1
 '''
 tags = ["its", "dada2"]
 
@@ -956,15 +1012,41 @@ output = [
     "results/dada2/ref_taxonomy.sbdi-gtdb_R11-RS232-1.txt",
 ]
 shell = '''
-mkdir -p work/format_taxonomy
-cp {input[0]} {input[1]} work/format_taxonomy/
-cd work/format_taxonomy
-sh ../../scripts/taxref_reformat_sbdi-gtdb.sh
-cp assignTaxonomy.fna addSpecies.fna "$OLDPWD/intermediates/dada2/"
-echo -e "--dada_ref_taxonomy: sbdi-gtdb=R11-RS232-1\\n" > "$OLDPWD/results/dada2/ref_taxonomy.sbdi-gtdb_R11-RS232-1.txt"
-echo -e "Title: SBDI-GTDB - Sativa curated 16S GTDB database - Release R11-RS232-1\\n" >> "$OLDPWD/results/dada2/ref_taxonomy.sbdi-gtdb_R11-RS232-1.txt"
-echo -e "Citation: Lundin D, Andersson A. SBDI Sativa curated 16S GTDB database. FigShare. doi: 10.17044/scilifelab.14869077.v12\\n" >> "$OLDPWD/results/dada2/ref_taxonomy.sbdi-gtdb_R11-RS232-1.txt"
-echo "All entries: file:[https://ndownloader.figshare.com/files/64711203, https://ndownloader.figshare.com/files/64711218], fmtscript:taxref_reformat_sbdi-gtdb.sh, taxlevels:Domain,Kingdom,Phylum,Class,Order,Family,Genus,Species, dbversion:SBDI-GTDB-R11-RS232-1, title:SBDI-GTDB - Sativa curated 16S GTDB database - Release R11-RS232-1, citation:Lundin D, Andersson A. SBDI Sativa curated 16S GTDB database. FigShare. doi: 10.17044/scilifelab.14869077.v12" >> "$OLDPWD/results/dada2/ref_taxonomy.sbdi-gtdb_R11-RS232-1.txt"
+set -euo pipefail
+ROOT="$PWD"
+mkdir -p "$ROOT/intermediates/dada2" "$ROOT/results/dada2"
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/oxo-format_taxonomy.XXXXXX")
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    rm -rf "$SCRATCH"
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -f "$ROOT/{output[0]}" "$ROOT/{output[1]}" "$ROOT/{output[2]}"
+    fi
+    return "$status"
+}
+trap cleanup EXIT
+rm -f "$ROOT/{output[0]}" "$ROOT/{output[1]}" "$ROOT/{output[2]}"
+cp "$ROOT/{input[0]}" "$ROOT/{input[1]}" "$SCRATCH/"
+(
+    cd "$SCRATCH"
+    sh "$ROOT/scripts/taxref_reformat_sbdi-gtdb.sh"
+)
+for f in assignTaxonomy.fna addSpecies.fna; do
+    [ -s "$SCRATCH/$f" ] || { echo "ERROR: reformat did not produce a non-empty $f" >&2; exit 1; }
+    head -n 1 "$SCRATCH/$f" | grep -q '^>' || { echo "ERROR: $f does not start with a FASTA header" >&2; exit 1; }
+done
+{
+    printf '%s\n\n' "--dada_ref_taxonomy: sbdi-gtdb=R11-RS232-1"
+    printf '%s\n\n' "Title: SBDI-GTDB - Sativa curated 16S GTDB database - Release R11-RS232-1"
+    printf '%s\n\n' "Citation: Lundin D, Andersson A. SBDI Sativa curated 16S GTDB database. FigShare. doi: 10.17044/scilifelab.14869077.v12"
+    printf '%s\n' "All entries: file:[https://ndownloader.figshare.com/files/64711203, https://ndownloader.figshare.com/files/64711218], fmtscript:taxref_reformat_sbdi-gtdb.sh, taxlevels:Domain,Kingdom,Phylum,Class,Order,Family,Genus,Species, dbversion:SBDI-GTDB-R11-RS232-1, title:SBDI-GTDB - Sativa curated 16S GTDB database - Release R11-RS232-1, citation:Lundin D, Andersson A. SBDI Sativa curated 16S GTDB database. FigShare. doi: 10.17044/scilifelab.14869077.v12"
+} > "$SCRATCH/ref_taxonomy.sbdi-gtdb_R11-RS232-1.txt"
+[ -s "$SCRATCH/ref_taxonomy.sbdi-gtdb_R11-RS232-1.txt" ] || { echo "ERROR: ref_taxonomy metadata missing/empty" >&2; exit 1; }
+mv "$SCRATCH/assignTaxonomy.fna" "$ROOT/{output[0]}"
+mv "$SCRATCH/addSpecies.fna" "$ROOT/{output[1]}"
+mv "$SCRATCH/ref_taxonomy.sbdi-gtdb_R11-RS232-1.txt" "$ROOT/{output[2]}"
+PUBLISH_OK=1
 '''
 tags = ["reference"]
 
@@ -1028,8 +1110,10 @@ time_limit = "24h"
 #      path, via the same strict scripts/run_chunked_taxonomy.sh); the
 #      resulting tables are mapped back onto the full-length ASV
 #      sequences (upstream FORMAT_TAXRESULTS:
-#      add_full_sequence_to_taxfile.py), validated, and published under
-#      the same results/dada2/ASV_tax*.tsv names as the default path.
+#      add_full_sequence_to_taxfile; implemented in base R as
+#      scripts/add_full_sequence_to_taxfile.R so the rule stays in the
+#      R-only dada2 env), validated, and published under the same
+#      results/dada2/ASV_tax*.tsv names as the default path.
 # ------------------------------------------------------------------
 [[rules]]
 name = "dada2_taxonomy_its"
@@ -1053,9 +1137,10 @@ rm -f {output[0]} {output[1]} {output[2]} {output[3]}
 bash scripts/run_chunked_taxonomy.sh {input[0]} ASV_ITS_seqs work/dada2_taxonomy_its .ASV_ITS_tax.sbdi-gtdb_R11-RS232-1 {input[2]} {input[3]} "{config.dada_assign_taxlevels}" {config.seed} {threads} {config.dada_min_boot} {config.dada_taxonomy_rc} {config.dada_addspecies_allowmultiple} {config.dada_assign_chunksize} work/dada2_taxonomy_its/ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.tsv work/dada2_taxonomy_its/ASV_ITS_tax_species.sbdi-gtdb_R11-RS232-1.tsv
 mkdir -p results/dada2 results/dada2/args
 # Map the ITS-cut taxonomy back onto the full-length ASVs into scratch
-# files, validate them, then publish all declared outputs via mv.
-python3 scripts/add_full_sequence_to_taxfile.py work/dada2_taxonomy_its/ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.tsv {input[1]} work/dada2_taxonomy_its/publish_ASV_tax.tsv
-python3 scripts/add_full_sequence_to_taxfile.py work/dada2_taxonomy_its/ASV_ITS_tax_species.sbdi-gtdb_R11-RS232-1.tsv {input[1]} work/dada2_taxonomy_its/publish_ASV_tax_species.tsv
+# files (base R helper: the dada2 env has R but no pandas), validate
+# them, then publish all declared outputs via mv.
+Rscript scripts/add_full_sequence_to_taxfile.R work/dada2_taxonomy_its/ASV_ITS_tax.sbdi-gtdb_R11-RS232-1.tsv {input[1]} work/dada2_taxonomy_its/publish_ASV_tax.tsv
+Rscript scripts/add_full_sequence_to_taxfile.R work/dada2_taxonomy_its/ASV_ITS_tax_species.sbdi-gtdb_R11-RS232-1.tsv {input[1]} work/dada2_taxonomy_its/publish_ASV_tax_species.tsv
 n_full=$(awk '/^>/{n++} END{print n+0}' {input[1]})
 [ "$n_full" -gt 0 ] || { echo "ERROR: {input[1]} has no sequences" >&2; exit 1; }
 for f in work/dada2_taxonomy_its/publish_ASV_tax.tsv work/dada2_taxonomy_its/publish_ASV_tax_species.tsv; do
@@ -1885,6 +1970,7 @@ for f in {output}; do rm -rf "$ROOT/$f"; done
 CATS=$(cat {input[5]})
 if [ -z "$CATS" ]; then
     echo "WARNING: no suitable metadata category found for beta-group-significance" >&2
+    bash "$ROOT/scripts/emit_empty_category_outputs.sh" "WARNING: no suitable metadata category found for beta-group-significance; beta diversity analysis not run" {output}
     PUBLISH_OK=1
     exit 0
 fi
@@ -2236,6 +2322,7 @@ for f in {output}; do rm -rf "$ROOT/$f"; done
 CATS=$(cat {input[3]})
 if [ -z "$CATS" ]; then
     echo "WARNING: no suitable metadata category found for ANCOM" >&2
+    bash "$ROOT/scripts/emit_empty_category_outputs.sh" "WARNING: no suitable metadata category found for ANCOM; analysis not run" {output}
     PUBLISH_OK=1
     exit 0
 fi
@@ -2331,6 +2418,7 @@ for f in {output}; do rm -rf "$ROOT/$f"; done
 if [ -n "{config.ancombc_formula}" ]; then FORMULAS=$(printf '%s' "{config.ancombc_formula}" | tr ',' ' '); UNFILTERED=1; else FORMULAS=$(cat {input[3]}); UNFILTERED=0; fi
 if [ -z "$FORMULAS" ]; then
     echo "WARNING: no suitable metadata category/formula found for ANCOM-BC" >&2
+    bash "$ROOT/scripts/emit_empty_category_outputs.sh" "WARNING: no suitable metadata category/formula found for ANCOM-BC; analysis not run" {output}
     PUBLISH_OK=1
     exit 0
 fi
@@ -2431,6 +2519,7 @@ for f in {output}; do rm -rf "$ROOT/$f"; done
 if [ -n "{config.ancombc2_formula}" ]; then FORMULAS=$(printf '%s' "{config.ancombc2_formula}" | tr ',' ' '); UNFILTERED=1; else FORMULAS=$(cat {input[3]}); UNFILTERED=0; fi
 if [ -z "$FORMULAS" ]; then
     echo "WARNING: no suitable metadata category/formula found for ANCOM-BC2" >&2
+    bash "$ROOT/scripts/emit_empty_category_outputs.sh" "WARNING: no suitable metadata category/formula found for ANCOM-BC2; analysis not run" {output}
     PUBLISH_OK=1
     exit 0
 fi
@@ -2648,12 +2737,39 @@ output = [
     "results/multiqc/multiqc_plots/",
 ]
 shell = '''
-mkdir -p work/multiqc
-cp {input} work/multiqc/
-cd work/multiqc
-multiqc --force --config multiqc_config.yml .
-cp -r multiqc_data multiqc_plots "$OLDPWD/results/multiqc/"
-cp multiqc_report.html "$OLDPWD/results/multiqc/multiqc_report.html"
+set -euo pipefail
+ROOT="$PWD"
+report_out="$ROOT/{output[0]}"
+data_out="$ROOT/{output[1]}"
+data_out="${data_out%/}"
+plots_out="$ROOT/{output[2]}"
+plots_out="${plots_out%/}"
+mkdir -p "$(dirname "$report_out")" "$(dirname "$data_out")" "$(dirname "$plots_out")"
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/oxo-multiqc.XXXXXX")
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    rm -rf "$SCRATCH"
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -rf "$report_out" "$data_out" "$plots_out"
+    fi
+    return "$status"
+}
+trap cleanup EXIT
+rm -rf "$report_out" "$data_out" "$plots_out"
+cp {input} "$SCRATCH/"
+(
+    cd "$SCRATCH"
+    multiqc --force --config multiqc_config.yml .
+)
+[ -s "$SCRATCH/multiqc_report.html" ] || { echo "ERROR: multiqc_report.html missing/empty" >&2; exit 1; }
+[ -d "$SCRATCH/multiqc_data" ] && [ -n "$(ls -A "$SCRATCH/multiqc_data")" ] || { echo "ERROR: multiqc_data missing/empty" >&2; exit 1; }
+[ -d "$SCRATCH/multiqc_plots" ] && [ -n "$(ls -A "$SCRATCH/multiqc_plots")" ] || { echo "ERROR: multiqc_plots missing/empty" >&2; exit 1; }
+cp "$SCRATCH/multiqc_report.html" "$report_out"
+cp -R "$SCRATCH/multiqc_data" "$data_out"
+cp -R "$SCRATCH/multiqc_plots" "$plots_out"
+[ -s "$report_out" ] && [ -n "$(ls -A "$data_out")" ] && [ -n "$(ls -A "$plots_out")" ] || { echo "ERROR: published multiqc outputs missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 
@@ -2807,7 +2923,8 @@ memory = "3G"
 # tool into the roobject channels independently (no priority
 # exclusions), so these variants key only on their own tool's config
 # key. Alt tables pass AS-IS; the placement tree is used when pplace is
-# configured (file-exists guarded, consistent with summary_report).
+# configured (non-empty-tree guarded: absent/empty grafted.newick passes
+# none.tree rather than an empty tree file).
 [[rules]]
 name = "phyloseq_pplace"
 description = "Phyloseq R object (RDS) from the phylogenetic-placement taxonomy"
@@ -2853,18 +2970,33 @@ output = [
     "results/phyloseq/kraken2_phyloseq.rds",
 ]
 shell = '''
-mkdir -p work/phyloseq_kraken2 results/phyloseq
-cp {input[0]} work/phyloseq_kraken2/taxonomy.tsv
-cp {input[1]} work/phyloseq_kraken2/ASV_table.tsv
-cp {input[2]} work/phyloseq_kraken2/metadata.tsv
-cd work/phyloseq_kraken2
-if [ -f ../../intermediates/pplace/grafted.newick ]; then
-    cp ../../intermediates/pplace/grafted.newick tree.newick
+set -euo pipefail
+ROOT="$PWD"
+rm -rf "$ROOT/work/phyloseq_kraken2"
+mkdir -p "$ROOT/work/phyloseq_kraken2" "$ROOT/results/phyloseq"
+rm -f "$ROOT/results/phyloseq/kraken2_phyloseq.rds"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then rm -f "$ROOT/results/phyloseq/kraken2_phyloseq.rds"; fi
+    return "$status"
+}
+trap cleanup EXIT
+cp "$ROOT/{input[0]}" "$ROOT/work/phyloseq_kraken2/taxonomy.tsv"
+cp "$ROOT/{input[1]}" "$ROOT/work/phyloseq_kraken2/ASV_table.tsv"
+cp "$ROOT/{input[2]}" "$ROOT/work/phyloseq_kraken2/metadata.tsv"
+cd "$ROOT/work/phyloseq_kraken2"
+if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
+    cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
+    TREE_ARG=tree.newick
 else
-    cp /dev/null tree.newick
+    TREE_ARG=none.tree
 fi
-Rscript ../../scripts/phyloseq.R kraken2 taxonomy.tsv ASV_table.tsv metadata.tsv tree.newick
-cp kraken2_phyloseq.rds "$OLDPWD/results/phyloseq/kraken2_phyloseq.rds"
+Rscript "$ROOT/scripts/phyloseq.R" kraken2 taxonomy.tsv ASV_table.tsv metadata.tsv "$TREE_ARG"
+[ -s kraken2_phyloseq.rds ] || { echo "ERROR: phyloseq object missing/empty" >&2; exit 1; }
+cp kraken2_phyloseq.rds "$ROOT/results/phyloseq/kraken2_phyloseq.rds"
+[ -s "$ROOT/results/phyloseq/kraken2_phyloseq.rds" ] || { echo "ERROR: published phyloseq object missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 
@@ -2888,18 +3020,33 @@ output = [
     "results/phyloseq/sintax_phyloseq.rds",
 ]
 shell = '''
-mkdir -p work/phyloseq_sintax results/phyloseq
-cp {input[0]} work/phyloseq_sintax/taxonomy.tsv
-cp {input[1]} work/phyloseq_sintax/ASV_table.tsv
-cp {input[2]} work/phyloseq_sintax/metadata.tsv
-cd work/phyloseq_sintax
-if [ -f ../../intermediates/pplace/grafted.newick ]; then
-    cp ../../intermediates/pplace/grafted.newick tree.newick
+set -euo pipefail
+ROOT="$PWD"
+rm -rf "$ROOT/work/phyloseq_sintax"
+mkdir -p "$ROOT/work/phyloseq_sintax" "$ROOT/results/phyloseq"
+rm -f "$ROOT/results/phyloseq/sintax_phyloseq.rds"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then rm -f "$ROOT/results/phyloseq/sintax_phyloseq.rds"; fi
+    return "$status"
+}
+trap cleanup EXIT
+cp "$ROOT/{input[0]}" "$ROOT/work/phyloseq_sintax/taxonomy.tsv"
+cp "$ROOT/{input[1]}" "$ROOT/work/phyloseq_sintax/ASV_table.tsv"
+cp "$ROOT/{input[2]}" "$ROOT/work/phyloseq_sintax/metadata.tsv"
+cd "$ROOT/work/phyloseq_sintax"
+if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
+    cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
+    TREE_ARG=tree.newick
 else
-    cp /dev/null tree.newick
+    TREE_ARG=none.tree
 fi
-Rscript ../../scripts/phyloseq.R sintax taxonomy.tsv ASV_table.tsv metadata.tsv tree.newick
-cp sintax_phyloseq.rds "$OLDPWD/results/phyloseq/sintax_phyloseq.rds"
+Rscript "$ROOT/scripts/phyloseq.R" sintax taxonomy.tsv ASV_table.tsv metadata.tsv "$TREE_ARG"
+[ -s sintax_phyloseq.rds ] || { echo "ERROR: phyloseq object missing/empty" >&2; exit 1; }
+cp sintax_phyloseq.rds "$ROOT/results/phyloseq/sintax_phyloseq.rds"
+[ -s "$ROOT/results/phyloseq/sintax_phyloseq.rds" ] || { echo "ERROR: published phyloseq object missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 
@@ -2923,18 +3070,33 @@ output = [
     "results/phyloseq/vsearch_lca_phyloseq.rds",
 ]
 shell = '''
-mkdir -p work/phyloseq_vsearch_lca results/phyloseq
-cp {input[0]} work/phyloseq_vsearch_lca/taxonomy.tsv
-cp {input[1]} work/phyloseq_vsearch_lca/ASV_table.tsv
-cp {input[2]} work/phyloseq_vsearch_lca/metadata.tsv
-cd work/phyloseq_vsearch_lca
-if [ -f ../../intermediates/pplace/grafted.newick ]; then
-    cp ../../intermediates/pplace/grafted.newick tree.newick
+set -euo pipefail
+ROOT="$PWD"
+rm -rf "$ROOT/work/phyloseq_vsearch_lca"
+mkdir -p "$ROOT/work/phyloseq_vsearch_lca" "$ROOT/results/phyloseq"
+rm -f "$ROOT/results/phyloseq/vsearch_lca_phyloseq.rds"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then rm -f "$ROOT/results/phyloseq/vsearch_lca_phyloseq.rds"; fi
+    return "$status"
+}
+trap cleanup EXIT
+cp "$ROOT/{input[0]}" "$ROOT/work/phyloseq_vsearch_lca/taxonomy.tsv"
+cp "$ROOT/{input[1]}" "$ROOT/work/phyloseq_vsearch_lca/ASV_table.tsv"
+cp "$ROOT/{input[2]}" "$ROOT/work/phyloseq_vsearch_lca/metadata.tsv"
+cd "$ROOT/work/phyloseq_vsearch_lca"
+if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
+    cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
+    TREE_ARG=tree.newick
 else
-    cp /dev/null tree.newick
+    TREE_ARG=none.tree
 fi
-Rscript ../../scripts/phyloseq.R vsearch_lca taxonomy.tsv ASV_table.tsv metadata.tsv tree.newick
-cp vsearch_lca_phyloseq.rds "$OLDPWD/results/phyloseq/vsearch_lca_phyloseq.rds"
+Rscript "$ROOT/scripts/phyloseq.R" vsearch_lca taxonomy.tsv ASV_table.tsv metadata.tsv "$TREE_ARG"
+[ -s vsearch_lca_phyloseq.rds ] || { echo "ERROR: phyloseq object missing/empty" >&2; exit 1; }
+cp vsearch_lca_phyloseq.rds "$ROOT/results/phyloseq/vsearch_lca_phyloseq.rds"
+[ -s "$ROOT/results/phyloseq/vsearch_lca_phyloseq.rds" ] || { echo "ERROR: published phyloseq object missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 
@@ -3020,18 +3182,33 @@ output = [
     "results/treesummarizedexperiment/kraken2_TreeSummarizedExperiment.rds",
 ]
 shell = '''
-mkdir -p work/tse_kraken2 results/treesummarizedexperiment
-cp {input[0]} work/tse_kraken2/taxonomy.tsv
-cp {input[1]} work/tse_kraken2/ASV_table.tsv
-cp {input[2]} work/tse_kraken2/metadata.tsv
-cd work/tse_kraken2
-if [ -f ../../intermediates/pplace/grafted.newick ]; then
-    cp ../../intermediates/pplace/grafted.newick tree.newick
+set -euo pipefail
+ROOT="$PWD"
+rm -rf "$ROOT/work/tse_kraken2"
+mkdir -p "$ROOT/work/tse_kraken2" "$ROOT/results/treesummarizedexperiment"
+rm -f "$ROOT/results/treesummarizedexperiment/kraken2_TreeSummarizedExperiment.rds"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then rm -f "$ROOT/results/treesummarizedexperiment/kraken2_TreeSummarizedExperiment.rds"; fi
+    return "$status"
+}
+trap cleanup EXIT
+cp "$ROOT/{input[0]}" "$ROOT/work/tse_kraken2/taxonomy.tsv"
+cp "$ROOT/{input[1]}" "$ROOT/work/tse_kraken2/ASV_table.tsv"
+cp "$ROOT/{input[2]}" "$ROOT/work/tse_kraken2/metadata.tsv"
+cd "$ROOT/work/tse_kraken2"
+if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
+    cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
+    TREE_ARG=tree.newick
 else
-    cp /dev/null tree.newick
+    TREE_ARG=none.tree
 fi
-Rscript ../../scripts/treesummarizedexperiment.R kraken2 taxonomy.tsv ASV_table.tsv metadata.tsv tree.newick
-cp kraken2_TreeSummarizedExperiment.rds "$OLDPWD/results/treesummarizedexperiment/kraken2_TreeSummarizedExperiment.rds"
+Rscript "$ROOT/scripts/treesummarizedexperiment.R" kraken2 taxonomy.tsv ASV_table.tsv metadata.tsv "$TREE_ARG"
+[ -s kraken2_TreeSummarizedExperiment.rds ] || { echo "ERROR: TreeSummarizedExperiment object missing/empty" >&2; exit 1; }
+cp kraken2_TreeSummarizedExperiment.rds "$ROOT/results/treesummarizedexperiment/kraken2_TreeSummarizedExperiment.rds"
+[ -s "$ROOT/results/treesummarizedexperiment/kraken2_TreeSummarizedExperiment.rds" ] || { echo "ERROR: published TreeSummarizedExperiment object missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 
@@ -3055,18 +3232,33 @@ output = [
     "results/treesummarizedexperiment/sintax_TreeSummarizedExperiment.rds",
 ]
 shell = '''
-mkdir -p work/tse_sintax results/treesummarizedexperiment
-cp {input[0]} work/tse_sintax/taxonomy.tsv
-cp {input[1]} work/tse_sintax/ASV_table.tsv
-cp {input[2]} work/tse_sintax/metadata.tsv
-cd work/tse_sintax
-if [ -f ../../intermediates/pplace/grafted.newick ]; then
-    cp ../../intermediates/pplace/grafted.newick tree.newick
+set -euo pipefail
+ROOT="$PWD"
+rm -rf "$ROOT/work/tse_sintax"
+mkdir -p "$ROOT/work/tse_sintax" "$ROOT/results/treesummarizedexperiment"
+rm -f "$ROOT/results/treesummarizedexperiment/sintax_TreeSummarizedExperiment.rds"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then rm -f "$ROOT/results/treesummarizedexperiment/sintax_TreeSummarizedExperiment.rds"; fi
+    return "$status"
+}
+trap cleanup EXIT
+cp "$ROOT/{input[0]}" "$ROOT/work/tse_sintax/taxonomy.tsv"
+cp "$ROOT/{input[1]}" "$ROOT/work/tse_sintax/ASV_table.tsv"
+cp "$ROOT/{input[2]}" "$ROOT/work/tse_sintax/metadata.tsv"
+cd "$ROOT/work/tse_sintax"
+if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
+    cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
+    TREE_ARG=tree.newick
 else
-    cp /dev/null tree.newick
+    TREE_ARG=none.tree
 fi
-Rscript ../../scripts/treesummarizedexperiment.R sintax taxonomy.tsv ASV_table.tsv metadata.tsv tree.newick
-cp sintax_TreeSummarizedExperiment.rds "$OLDPWD/results/treesummarizedexperiment/sintax_TreeSummarizedExperiment.rds"
+Rscript "$ROOT/scripts/treesummarizedexperiment.R" sintax taxonomy.tsv ASV_table.tsv metadata.tsv "$TREE_ARG"
+[ -s sintax_TreeSummarizedExperiment.rds ] || { echo "ERROR: TreeSummarizedExperiment object missing/empty" >&2; exit 1; }
+cp sintax_TreeSummarizedExperiment.rds "$ROOT/results/treesummarizedexperiment/sintax_TreeSummarizedExperiment.rds"
+[ -s "$ROOT/results/treesummarizedexperiment/sintax_TreeSummarizedExperiment.rds" ] || { echo "ERROR: published TreeSummarizedExperiment object missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 
@@ -3090,18 +3282,33 @@ output = [
     "results/treesummarizedexperiment/vsearch_lca_TreeSummarizedExperiment.rds",
 ]
 shell = '''
-mkdir -p work/tse_vsearch_lca results/treesummarizedexperiment
-cp {input[0]} work/tse_vsearch_lca/taxonomy.tsv
-cp {input[1]} work/tse_vsearch_lca/ASV_table.tsv
-cp {input[2]} work/tse_vsearch_lca/metadata.tsv
-cd work/tse_vsearch_lca
-if [ -f ../../intermediates/pplace/grafted.newick ]; then
-    cp ../../intermediates/pplace/grafted.newick tree.newick
+set -euo pipefail
+ROOT="$PWD"
+rm -rf "$ROOT/work/tse_vsearch_lca"
+mkdir -p "$ROOT/work/tse_vsearch_lca" "$ROOT/results/treesummarizedexperiment"
+rm -f "$ROOT/results/treesummarizedexperiment/vsearch_lca_TreeSummarizedExperiment.rds"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then rm -f "$ROOT/results/treesummarizedexperiment/vsearch_lca_TreeSummarizedExperiment.rds"; fi
+    return "$status"
+}
+trap cleanup EXIT
+cp "$ROOT/{input[0]}" "$ROOT/work/tse_vsearch_lca/taxonomy.tsv"
+cp "$ROOT/{input[1]}" "$ROOT/work/tse_vsearch_lca/ASV_table.tsv"
+cp "$ROOT/{input[2]}" "$ROOT/work/tse_vsearch_lca/metadata.tsv"
+cd "$ROOT/work/tse_vsearch_lca"
+if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
+    cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
+    TREE_ARG=tree.newick
 else
-    cp /dev/null tree.newick
+    TREE_ARG=none.tree
 fi
-Rscript ../../scripts/treesummarizedexperiment.R vsearch_lca taxonomy.tsv ASV_table.tsv metadata.tsv tree.newick
-cp vsearch_lca_TreeSummarizedExperiment.rds "$OLDPWD/results/treesummarizedexperiment/vsearch_lca_TreeSummarizedExperiment.rds"
+Rscript "$ROOT/scripts/treesummarizedexperiment.R" vsearch_lca taxonomy.tsv ASV_table.tsv metadata.tsv "$TREE_ARG"
+[ -s vsearch_lca_TreeSummarizedExperiment.rds ] || { echo "ERROR: TreeSummarizedExperiment object missing/empty" >&2; exit 1; }
+cp vsearch_lca_TreeSummarizedExperiment.rds "$ROOT/results/treesummarizedexperiment/vsearch_lca_TreeSummarizedExperiment.rds"
+[ -s "$ROOT/results/treesummarizedexperiment/vsearch_lca_TreeSummarizedExperiment.rds" ] || { echo "ERROR: published TreeSummarizedExperiment object missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 

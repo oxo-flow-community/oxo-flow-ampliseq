@@ -13,7 +13,9 @@ channels:
 dependencies:
   - bioconductor-dada2=1.26
   - r-base=4.2
-  - r-digest
+  # upstream module lock pins r-digest 0.6.39, which only builds for
+  # r-base >=4.4; 0.6.36 is the latest conda-forge build for r-base 4.2
+  - r-digest=0.6.36
   # bioconductor-biostrings for the ITS length filter (upstream
   # FILTER_LEN_ITSX uses biostrings 2.58.0 with r-base 4.0.3; 2.66.0 is
   # the R 4.2 build)
