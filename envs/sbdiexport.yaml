@@ -2,6 +2,7 @@
 # SBDIEXPORT module pin). r-lubridate is added on top: tidyverse 1.2.1 does
 # not bundle it (bundling starts with 2.x) but sbdiexportreannotate.R calls
 # lubridate::today() — upstream's own container happens to carry it.
+# Pinned to the R 3.5 build (r-tidyverse=1.2.1 resolves r-base 3.5.1).
 # Channel NAMES only (no mirror URLs): CN users point their conda config
 # at a domestic mirror, international users use the defaults.
 channels:
@@ -10,4 +11,4 @@ channels:
   - nodefaults
 dependencies:
   - r-tidyverse=1.2.1
-  - r-lubridate
+  - r-lubridate=1.7.8

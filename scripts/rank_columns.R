@@ -27,3 +27,13 @@ drop_non_rank_columns <- function(df, keep_sequence = FALSE) {
   }
   df[, !mask, drop = FALSE]
 }
+
+# A tree path is usable only when it exists as a non-empty regular file:
+# passing a 0-byte file (historically created with `cp /dev/null`) makes
+# phyloseq::read_tree / ape::read.tree fail on empty input, while a
+# non-existent path is treated as "no tree staged" by the callers.
+usable_tree_file <- function(path) {
+  !is.null(path) && length(path) == 1L && !is.na(path) &&
+    nzchar(path) && file.exists(path) && !dir.exists(path) &&
+    isTRUE(file.info(path)$size > 0)
+}

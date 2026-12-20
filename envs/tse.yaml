@@ -2,7 +2,8 @@
 # experiment=2.10.0 + r-base 4.3.2, the module's own pins). The inline R also
 # uses DNAStringSet (bioconductor-biostrings) and ape::read.tree (r-ape),
 # both pulled in transitively by the module's container but listed explicitly
-# here so the conda env is self-sufficient.
+# here so the conda env is self-sufficient; both are pinned to their
+# R 4.3 / Bioconductor 3.18-era builds.
 # Channel NAMES only (no mirror URLs): CN users point their conda config
 # at a domestic mirror, international users use the defaults.
 channels:
@@ -12,5 +13,5 @@ channels:
 dependencies:
   - bioconductor-treesummarizedexperiment=2.10.0
   - r-base=4.3.2
-  - bioconductor-biostrings
-  - r-ape
+  - bioconductor-biostrings=2.70.1
+  - r-ape=5.7_1

@@ -5,8 +5,9 @@
 # the oxo-flow port can invoke it as:
 #   Rscript scripts/phyloseq.R <prefix> <tax_tsv> <otu_tsv> <sam_tsv> <tree>
 # Pass a non-existent path as <tree> (e.g. "none.tree") when no tree is
-# available — the file.exists() guard then skips it, exactly like upstream
-# when no phylogeny is staged.
+# available — the usable_tree_file() guard then skips it, exactly like
+# upstream when no phylogeny is staged. An empty file is also skipped
+# rather than handed to read_tree (which cannot parse 0 bytes).
 # versions.yml emission is skipped on purpose (engine versions.yml adoption
 # is a separate, later change for this repo).
 
@@ -46,7 +47,7 @@ if (file.exists(sam_tsv)) {
     phy_obj <- merge_phyloseq(phy_obj, SAM)
 }
 
-if (file.exists(tree)) {
+if (usable_tree_file(tree)) {
     TREE    <- read_tree(tree)
     phy_obj <- merge_phyloseq(phy_obj, TREE)
 }

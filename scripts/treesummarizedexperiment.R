@@ -6,8 +6,9 @@
 # invoke it as:
 #   Rscript scripts/treesummarizedexperiment.R <prefix> <tax_tsv> <otu_tsv> <sam_tsv> <tree>
 # Pass a non-existent path as <tree> (e.g. "none.tree") when no tree is
-# available — the file.exists() guard then skips it, exactly like upstream
-# when no phylogeny is staged.
+# available — the usable_tree_file() guard then skips it, exactly like
+# upstream when no phylogeny is staged. An empty file is also skipped
+# rather than handed to ape::read.tree (which cannot parse 0 bytes).
 # versions.yml emission is skipped on purpose (engine versions.yml adoption
 # is a separate, later change for this repo).
 
@@ -67,7 +68,7 @@ if (file.exists(sam_tsv)) {
 
 # If provided, we add phylogeny. The rownames in abundance matrix must match
 # with node labels in phylogeny.
-if (file.exists(tree)) {
+if (usable_tree_file(tree)) {
     phylogeny <- ape::read.tree(tree)
     rowTree(tse) <- phylogeny
 }

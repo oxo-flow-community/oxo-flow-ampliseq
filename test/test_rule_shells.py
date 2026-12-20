@@ -9,6 +9,7 @@ directory with boundary stubs for cutadapt / python3 / Rscript.  Covers:
 - failure/stale cleanup assertions.
 """
 import copy
+import gzip
 import os
 import shutil
 import sys
@@ -39,7 +40,7 @@ class RuleShellTests(unittest.TestCase):
         return cfg
 
     def run_rule(self, name, cfg=None, instance=None, contents=None, fail_cmd=None,
-                 extra_env=None, workspace_files=None):
+                 extra_env=None, workspace_files=None, workspace_symlinks=None):
         cfg = cfg or self.cfg
         rule = self.rules[name]
         sample = instance.get("sample") if instance else None
@@ -50,8 +51,16 @@ class RuleShellTests(unittest.TestCase):
         for path, data in (workspace_files or {}).items():
             full = os.path.join(root, path)
             os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "w") as fh:
-                fh.write(data)
+            if isinstance(data, bytes):
+                with open(full, "wb") as fh:
+                    fh.write(data)
+            else:
+                with open(full, "w") as fh:
+                    fh.write(data)
+        for path, target in (workspace_symlinks or {}).items():
+            full = os.path.join(root, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            os.symlink(target, full)
         harness.create_inputs(root, inputs, contents)
         log_path = os.path.join(root, "stub.log")
         open(log_path, "w").close()
@@ -227,6 +236,240 @@ class RuleShellTests(unittest.TestCase):
         )
         self.assertNotEqual(res_fail["rc"], 0)
         self.assertFalse(os.path.exists(os.path.join(res_fail["root"], res_fail["outputs"][0])))
+
+    def test_rename_raw_data_files_atomic_and_strict(self):
+        raw_cfg = self._cfg(raw_dir="rawdata")
+        contents = {
+            "rawdata/S1_R1.fastq.gz": "R1-DATA\n",
+            "rawdata/S1_R2.fastq.gz": "R2-DATA\n",
+        }
+        res = self.run_rule(
+            "rename_raw_data_files", cfg=raw_cfg, instance={"sample": "S1"}, contents=contents,
+            workspace_files={"intermediates/renamed/S1_1.fastq.gz": "STALE-REGULAR\n"},
+            workspace_symlinks={"intermediates/renamed/S1_2.fastq.gz": "../nonexistent-stale-target"},
+        )
+        self.assertEqual(res["rc"], 0, res["err"])
+        for rel, src_rel, expected in (
+            ("intermediates/renamed/S1_1.fastq.gz", "rawdata/S1_R1.fastq.gz", "R1-DATA\n"),
+            ("intermediates/renamed/S1_2.fastq.gz", "rawdata/S1_R2.fastq.gz", "R2-DATA\n"),
+        ):
+            out = os.path.join(res["root"], rel)
+            src = os.path.realpath(os.path.join(res["root"], src_rel))
+            self.assertTrue(os.path.islink(out), rel)
+            self.assertTrue(os.path.isabs(os.readlink(out)), rel)
+            self.assertEqual(os.path.realpath(out), src, rel)
+            with open(out) as fh:
+                self.assertEqual(fh.read(), expected)
+
+        # missing raw input: strict failure and stale outputs removed
+        cfg = self._cfg(raw_dir="rawdata")
+        shell, inputs, outputs = harness.render_rule(
+            self.rules["rename_raw_data_files"], cfg, sample="S1")
+        root = harness.new_workspace()
+        self.addCleanup(shutil.rmtree, root)
+        os.makedirs(os.path.join(root, "rawdata"), exist_ok=True)
+        with open(os.path.join(root, "rawdata", "S1_R1.fastq.gz"), "w") as fh:
+            fh.write("R1\n")
+        os.makedirs(os.path.join(root, "intermediates", "renamed"), exist_ok=True)
+        stale = os.path.join(root, outputs[0])
+        with open(stale, "w") as fh:
+            fh.write("STALE\n")
+        rc, out, err = harness.run_shell(shell, root)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("raw input missing", err)
+        self.assertFalse(os.path.exists(stale))
+
+    def test_filter_len_itsx_strict_scratch_and_stale_cleanup(self):
+        scratch = tempfile.mkdtemp(prefix="oxo-tmpdir-filter-")
+        self.addCleanup(shutil.rmtree, scratch)
+        res = self.run_rule(
+            "filter_len_itsx", extra_env={"TMPDIR": scratch},
+            workspace_files={
+                "work/filter_len_itsx/ASV_seqs.len.fasta": "STALE\n",
+                "intermediates/dada2/ASV_ITS_seqs.len.fasta": "STALE\n",
+                "results/itsx/ASV_len_orig.tsv": "STALE\n",
+            },
+        )
+        self.assertEqual(res["rc"], 0, res["err"])
+        self.assertEqual(os.listdir(scratch), [], "scratch dir not cleaned up")
+        self.assertIn(">ASV_1", self.read_output(res, res["outputs"][0]))
+        self.assertNotIn("STALE", self.read_output(res, res["outputs"][0]))
+        self.assertIn("scripts/filter_len.R", res["log"])
+        for rel in res["outputs"]:
+            self.assertGreater(os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+
+        res_fail = self.run_rule(
+            "filter_len_itsx", extra_env={"TMPDIR": scratch}, fail_cmd="filter_len.R",
+            workspace_files={res["outputs"][0]: "STALE\n", res["outputs"][1]: "STALE\n"},
+        )
+        self.assertNotEqual(res_fail["rc"], 0)
+        for rel in res_fail["outputs"]:
+            self.assertFalse(os.path.exists(os.path.join(res_fail["root"], rel)), rel)
+        self.assertEqual(os.listdir(scratch), [])
+
+    def test_format_taxonomy_strict_scratch_and_stale_cleanup(self):
+        scratch = tempfile.mkdtemp(prefix="oxo-tmpdir-format-")
+        self.addCleanup(shutil.rmtree, scratch)
+        assign_gz = gzip.compress(
+            b">ASV1;d__Bacteria;p__Firmicutes;c__Bacilli;o__Order\nACGT\n")
+        species_gz = gzip.compress(b">ASV1 Bacillus subtilis\nACGT\n")
+        contents = {
+            "intermediates/dada2/db/64711203.fna.gz": assign_gz,
+            "intermediates/dada2/db/64711218.fna.gz": species_gz,
+        }
+        res = self.run_rule(
+            "format_taxonomy", extra_env={"TMPDIR": scratch}, contents=contents,
+            workspace_files={
+                "work/format_taxonomy/assignTaxonomy.fna": "STALE\n",
+                "intermediates/dada2/assignTaxonomy.fna": "STALE\n",
+            },
+        )
+        self.assertEqual(res["rc"], 0, res["err"])
+        self.assertEqual(os.listdir(scratch), [], "scratch dir not cleaned up")
+        self.assertIn("d__Bacteria", self.read_output(res, res["outputs"][0]))
+        self.assertIn("Bacillus subtilis", self.read_output(res, res["outputs"][1]))
+        meta = self.read_output(res, res["outputs"][2])
+        self.assertIn("--dada_ref_taxonomy: sbdi-gtdb=R11-RS232-1", meta)
+        self.assertIn("Title: SBDI-GTDB", meta)
+        self.assertIn("Citation: Lundin D", meta)
+        self.assertIn("All entries: file:", meta)
+
+        bad = self.run_rule(
+            "format_taxonomy", extra_env={"TMPDIR": scratch},
+            contents={
+                "intermediates/dada2/db/64711203.fna.gz": "not-gzip\n",
+                "intermediates/dada2/db/64711218.fna.gz": "not-gzip\n",
+            },
+            workspace_files={
+                "results/dada2/ref_taxonomy.sbdi-gtdb_R11-RS232-1.txt": "STALE\n",
+            },
+        )
+        self.assertNotEqual(bad["rc"], 0)
+        for rel in bad["outputs"]:
+            self.assertFalse(os.path.exists(os.path.join(bad["root"], rel)), rel)
+        self.assertEqual(os.listdir(scratch), [])
+
+        # truncated gzip input fails the inner integrity check and rule trap
+        trunc = self.run_rule(
+            "format_taxonomy", extra_env={"TMPDIR": scratch},
+            contents={
+                "intermediates/dada2/db/64711203.fna.gz": assign_gz[:-4],
+                "intermediates/dada2/db/64711218.fna.gz": species_gz,
+            },
+            workspace_files={
+                "intermediates/dada2/assignTaxonomy.fna": "STALE\n",
+            },
+        )
+        self.assertNotEqual(trunc["rc"], 0)
+        self.assertIn("corrupt or truncated gzip", trunc["err"])
+        for rel in trunc["outputs"]:
+            self.assertFalse(os.path.exists(os.path.join(trunc["root"], rel)), rel)
+        self.assertEqual(os.listdir(scratch), [])
+
+    def test_multiqc_strict_scratch_and_stale_cleanup(self):
+        scratch = tempfile.mkdtemp(prefix="oxo-tmpdir-multiqc-")
+        self.addCleanup(shutil.rmtree, scratch)
+        res = self.run_rule(
+            "multiqc", extra_env={"TMPDIR": scratch},
+            workspace_files={
+                "results/multiqc/multiqc_report.html": "STALE\n",
+                "results/multiqc/multiqc_data/old.txt": "OLD\n",
+                "results/multiqc/multiqc_data/multiqc_data/nested.txt": "OLD\n",
+                "results/multiqc/multiqc_plots/old.svg": "OLD\n",
+                "work/multiqc/multiqc_report.html": "STALE\n",
+            },
+        )
+        self.assertEqual(res["rc"], 0, res["err"])
+        self.assertEqual(os.listdir(scratch), [], "scratch dir not cleaned up")
+        self.assertIn("<html>STUB", self.read_output(res, res["outputs"][0]))
+        self.assertTrue(os.path.isfile(os.path.join(
+            res["root"], "results/multiqc/multiqc_data", "multiqc_data.json")))
+        self.assertFalse(os.path.exists(os.path.join(
+            res["root"], "results/multiqc/multiqc_data/old.txt")))
+        self.assertFalse(os.path.exists(os.path.join(
+            res["root"], "results/multiqc/multiqc_data/multiqc_data")))
+        self.assertTrue(os.path.isfile(os.path.join(
+            res["root"], "results/multiqc/multiqc_plots", "stub.svg")))
+        self.assertFalse(os.path.exists(os.path.join(
+            res["root"], "results/multiqc/multiqc_plots/old.svg")))
+        self.assertIn("multiqc --force --config multiqc_config.yml .", res["log"])
+
+        res_fail = self.run_rule(
+            "multiqc", extra_env={"TMPDIR": scratch}, fail_cmd="multiqc",
+            workspace_files={
+                "results/multiqc/multiqc_report.html": "STALE\n",
+                "results/multiqc/multiqc_data/old.txt": "OLD\n",
+                "results/multiqc/multiqc_plots/old.svg": "OLD\n",
+            },
+        )
+        self.assertNotEqual(res_fail["rc"], 0)
+        for rel in ("results/multiqc/multiqc_report.html",
+                    "results/multiqc/multiqc_data",
+                    "results/multiqc/multiqc_plots"):
+            self.assertFalse(os.path.exists(os.path.join(res_fail["root"], rel)), rel)
+        self.assertEqual(os.listdir(scratch), [])
+
+    def test_phyloseq_tse_no_tree_fallback(self):
+        names = [
+            "phyloseq_kraken2", "phyloseq_sintax", "phyloseq_vsearch_lca",
+            "tse_kraken2", "tse_sintax", "tse_vsearch_lca",
+        ]
+        for name in names:
+            with self.subTest(rule=name, case="no-tree"):
+                res = self.run_rule(name)
+                self.assertEqual(res["rc"], 0, res["err"])
+                self.assertIn(" none.tree", res["log"])
+                self.assertNotIn("tree.newick", res["log"])
+                self.assertFalse(os.path.exists(os.path.join(
+                    res["root"], "work", name, "tree.newick")))
+                self.assertTrue(os.path.isfile(os.path.join(res["root"], res["outputs"][0])))
+            with self.subTest(rule=name, case="tree-present"):
+                res = self.run_rule(
+                    name, workspace_files={"intermediates/pplace/grafted.newick": "(A,B);\n"})
+                self.assertEqual(res["rc"], 0, res["err"])
+                self.assertIn(" tree.newick", res["log"])
+                self.assertNotIn(" none.tree", res["log"])
+            with self.subTest(rule=name, case="empty-tree-file"):
+                res = self.run_rule(
+                    name, workspace_files={"intermediates/pplace/grafted.newick": ""})
+                self.assertEqual(res["rc"], 0, res["err"])
+                self.assertIn(" none.tree", res["log"])
+
+    def test_its_taxonomy_rule_uses_r_mapping(self):
+        cfg = self._cfg(cut_its="full", dada_assign_chunksize=1)
+        contents = {
+            "intermediates/dada2/ASV_ITS_seqs.len.fasta": ">ASV_1\nITS1\n>ASV_2\nITS2\n",
+            "results/dada2/ASV_seqs.fasta": ">ASV_1\nFULL1\n>ASV_2\nFULL2\n>ASV_3\nFULL3\n",
+            "intermediates/dada2/assignTaxonomy.fna": ">db\nACGT\n",
+            "intermediates/dada2/addSpecies.fna": ">db\nACGT\n",
+        }
+        res = self.run_rule("dada2_taxonomy_its", cfg=cfg, contents=contents)
+        self.assertEqual(res["rc"], 0, res["err"] + res["out"])
+        self.assertIn("trap cleanup EXIT", res["shell"])
+        self.assertNotIn("python3", res["log"])
+        self.assertEqual(res["log"].count("add_full_sequence_to_taxfile.R"), 2)
+        for rel in res["outputs"]:
+            self.assertTrue(os.path.isfile(os.path.join(res["root"], rel)), rel)
+            self.assertGreater(os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+        tax_path = os.path.join(res["root"], res["outputs"][0])
+        with open(tax_path) as fh:
+            rows = [l.rstrip("\n").split("\t") for l in fh if l.strip()]
+        self.assertEqual(len(rows), 4)  # header + 3 full ASVs
+        self.assertEqual(sorted(r[0] for r in rows[1:]), ["ASV_1", "ASV_2", "ASV_3"])
+        seq_col = rows[0].index("sequence")
+        by_id = {r[0]: r[seq_col] for r in rows[1:]}
+        self.assertEqual(by_id["ASV_1"], "FULL1")
+        self.assertEqual(by_id["ASV_2"], "FULL2")
+        self.assertEqual(by_id["ASV_3"], "FULL3")
+
+        res_fail = self.run_rule(
+            "dada2_taxonomy_its", cfg=cfg, contents=contents,
+            fail_cmd="add_full_sequence_to_taxfile.R",
+            workspace_files={res["outputs"][0]: "STALE\n"},
+        )
+        self.assertNotEqual(res_fail["rc"], 0)
+        for rel in res_fail["outputs"]:
+            self.assertFalse(os.path.exists(os.path.join(res_fail["root"], rel)), rel)
 
 
 if __name__ == "__main__":
