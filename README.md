@@ -559,26 +559,68 @@ Other notes:
 
 Every one of the 100 rule shells starts with `set -euo pipefail` (enforced by
 `test/test_guard.py`, including mutation tests that remove the line, clear a
-work scratch dir or restore a `$(ls ... | tr ...)` command substitution and
-assert the guard fails). Rules that invoke tools in a scratch directory use
-either a per-run `mktemp -d` directory under `work/.<rule>.XXXXXX` with an
-`EXIT` trap that removes it, or a cleared fixed `work/<rule>` directory —
-the latter applies to the QIIME2 and SIDLE rules (cleared, not
-mktemp-isolated), the chunked taxonomy rules, and the daemon-free
-`kraken2_db_prep` (cleared persistent `work/kraken2_db_prep` DB staging
-directory because `db.ready` points at it).
-Declared outputs are cleared before a rerun, tool products are validated
-non-empty, and results are copied to a `.tmp.$$` file in the destination
-directory then renamed into place, so a failed or `--rerun` invocation can
-neither publish stale scratch/output files nor leave partial outputs. The
-single-line wrappers (`fastqc`, `cutadapt_summary*`, `dada2_quality_*`,
-`dada2_err`, `dada2_rmchimera`, `dada2_stats`, `merge_stats`) follow the same
-clear/validate/cleanup contract.
+work scratch dir, drop an EXIT trap, restore a `$(ls ... | tr ...)`
+substitution or remove a direct/transitive script input and assert the guard
+fails). Scratch handling is exact:
+- 29 rules use a per-run `mktemp -d` scratch directory with an `EXIT` trap:
+  26 under `$ROOT/work/.<rule>.XXXXXX` (`cutadapt`, `itsx_cutasv`,
+  `itsxrust_cutasv`, `kraken2_classify`, `kraken2_format_taxresults`,
+  `phyloseq`, `phyloseq_pplace`, `picrust`, the eight `pplace_*` rules
+  (`pplace_clustalo_align`, `pplace_epang_split`, `pplace_epang_place`,
+  `pplace_gappa_graft`, `pplace_gappa_assign`, `pplace_gappa_heattree`,
+  `pplace_format_tax`, `pplace_reformat_tax`), `sbdiexport`,
+  `sbdiexportreannotate`, `sintax_classify`, `sintax_format_db`,
+  `sintax_format_tax`, `treesummarizedexperiment`, `tse_pplace`,
+  `vsearch_lca_classify`, `vsearch_lca_format_db`,
+  `vsearch_lca_format_tax`), plus three under `${TMPDIR:-/tmp}`
+  (`filter_len_itsx`, `format_taxonomy`, `multiqc`).
+  `rename_raw_data_files` uses `mktemp` for its atomic symlink temp file.
+- 55 rules use a cleared fixed `work/<rule>` directory (cleared before each
+  run; **not** mktemp-isolated): the 29 `qiime2_*` rules and 14 `sidle_*`
+  rules, `dada2_taxonomy`, `dada2_taxonomy_its`, `kraken2_db_prep` (persistent
+  `work/kraken2_db_prep` because `db.ready` points at it),
+  `phyloseq_kraken2`, `phyloseq_sintax`, `phyloseq_vsearch_lca`,
+  `tse_kraken2`, `tse_sintax`, `tse_vsearch_lca`, `summary_report`,
+  `trunclen_fw`, `trunclen_rv`. `dada2_taxonomy`, `dada2_taxonomy_its`,
+  `trunclen_fw` and `trunclen_rv` remove their fixed scratch dir on exit;
+  `summary_report` removes `work/summary_report` (and a partial report) on
+  failure but keeps it on success like the other cleared fixed dirs.
+- 3 rules have no EXIT trap: `dada2_denoising`, `dada2_filtntrim`,
+  `download_taxonomy_db`. They use no temp/scratch directory; the first two
+  clear declared outputs before running and let the tools write them directly
+  (the engine verifies declared outputs), and `download_verified_gz.sh`
+  manages `.part`/`.source_url` resume state and validates `gzip -t` before
+  publishing.
+
+Declared outputs are cleared before a rerun and hardened shells validate
+tool products non-empty. 30 of the 100 shells publish declared outputs via a
+destination-local `.tmp.$$` temporary followed by `mv -f`: the 26
+mktemp-scratch rules listed above (all except `filter_len_itsx`,
+`format_taxonomy`, `multiqc`) plus `cutadapt_summary`,
+`cutadapt_summary_merge`, `kraken2_db_prep` and `summary_report`. 10 more
+(`fastqc`, `merge_stats`, `dada2_merge`, `dada2_err`, `dada2_quality_fw`,
+`dada2_quality_rv`, `dada2_quality_fw_preprocessed`,
+`dada2_quality_rv_preprocessed`, `dada2_rmchimera`, `dada2_stats`) mention
+`.tmp.$$` only when clearing stale files and let the tool write declared
+paths directly (their EXIT traps remove partial declared outputs on failure).
+The remaining 60 shells write declared outputs directly (`mv` from scratch
+for `filter_len_itsx`/`format_taxonomy`/`multiqc`, Rscript/QIIME2/SIDLE
+tools, `run_chunked_taxonomy.sh`) and therefore do **not** have universal
+atomic no-partial-output semantics on failure; the 3 trap-less rules above
+are among these direct writers and rely on stale-output clearing and engine
+output verification. Rules with an EXIT trap clean their per-run scratch and
+remove partial declared outputs on failure where the cleanup lists them
+(e.g. `cutadapt`, `summary_report`, `trunclen_fw`/`trunclen_rv`,
+`dada2_taxonomy`/`dada2_taxonomy_its`; QIIME2/SIDLE cleanup traps remove
+declared outputs on failure). The single-line wrappers (`fastqc`,
+`cutadapt_summary*`, `dada2_quality_*`, `dada2_err`, `dada2_rmchimera`,
+`dada2_stats`, `merge_stats`) follow the clear/validate/cleanup contract.
 
 Config-supplied paths: the engine's missing-input preflight resolves declared
 rule `input` paths against the workflow root (relative) or accepts absolute
-paths; it does **not** expand `~`. Any config key that appears in a scheduled
-rule's declared `input` — `metadata_file`, `pplace_aln`, `pplace_tree`,
+paths; it does **not** expand `~`. Any path-valued config key that appears in
+a scheduled rule's declared `input` — `metadata_file`, `pplace_aln`,
+`pplace_tree`,
 `pplace_taxonomy`, `sintax_ref_tax_custom`, `vsearch_lca_ref_tax_custom`,
 `kraken2_ref_tax_custom`, `raw_dir`, `sidle_ref_tax_custom`,
 `sidle_ref_tree_custom` — must therefore be relative to the workflow root or
@@ -598,18 +640,24 @@ paths that never enter engine preflight (e.g. `qiime_classifier` on
 declared SIDLE tax/tree paths are relative or absolute).
 `test/test_guard.py` forbids the old `"$ROOT/{input[N]}"`/`"$ROOT/{config.*}"`
 prefix (which broke absolute paths), requires any rule using the resolver to
-source it, and requires every dynamically invoked `$ROOT/scripts/...` script
-to be declared in the rule's `input` so the engine's `--workdir` source
-linker symlinks it (plain root-relative interpreter invocations such as
-`Rscript scripts/foo.R` are auto-linked by the engine and are used where the
-rule runs from the workflow root). `test/test_rule_shells.py` executes the
-shell-level relative/absolute/tilde cases and proves the old prefix fails;
-`test/test_engine_paths.py` asserts the real-engine contract: relative and
-absolute declared config inputs run end-to-end, literal tilde declared
-inputs fail preflight with the documented error (while a shell-only
-`qiime_classifier=~/...` runs through the engine), and representative real
-shells run from an external `--workdir` with the resolver and helper scripts
-symlinked.
+source it, and requires every workflow script invoked directly or
+transitively by a rule shell (including nested calls inside helper scripts
+such as `run_chunked_taxonomy.sh` -> `dada2_assign_taxonomy.R`/
+`dada2_add_species.R`, and sourced R helpers such as `rank_columns.R`,
+`dada2_stats_helpers.R`, `filtered_pairs.R`, `consensus_merge.R`) to be
+declared in that rule's `input` so the engine's `--workdir` source linker
+symlinks it. `test/test_rule_shells.py` executes the shell-level
+relative/absolute/tilde cases, proves the old prefix fails, covers cutadapt
+0-byte-output failure/atomic-publish cleanup and scratch-trap mutation
+checks, and exercises `dada2_taxonomy`/`dada2_taxonomy_its` scratch cleanup
+on success and injected failure; `test/test_engine_paths.py` asserts the
+real-engine contract: relative and absolute declared config inputs run
+end-to-end, literal tilde declared inputs fail preflight with the documented
+error (while a shell-only `qiime_classifier=~/...` runs through the engine),
+and representative real shells (`phyloseq`, `cutadapt_summary`, `cutadapt`,
+`pplace_clustalo_align`, `qiime2_metadata_categories`, `qiime2_preptax`,
+`dada2_taxonomy`, `dada2_taxonomy_its`) run from an external `--workdir`
+with the resolver and nested/helper scripts symlinked.
 
 ## Test
 

@@ -167,11 +167,53 @@ import re
 import rule_harness as harness
 
 
+def _script_graph():
+    """Return (script basenames, dependency map) from scripts/."""
+    scripts_dir = os.path.join(REPO, "scripts")
+    names = {n for n in os.listdir(scripts_dir)
+             if os.path.isfile(os.path.join(scripts_dir, n))}
+    deps = {}
+    for fn in names:
+        with open(os.path.join(scripts_dir, fn), errors="replace") as handle:
+            body = handle.read()
+        d = set()
+        for line in body.splitlines():
+            if line.strip().startswith("#"):
+                continue
+            # Catch sibling script references in any form:
+            # scripts/foo.R, $SCRIPT_DIR/foo.R, "foo.R" (R source()).
+            for m in re.findall(
+                    r"([A-Za-z0-9_.\-]+\.(?:R|r|py|sh))", line):
+                if m in names and m != fn:
+                    d.add(m)
+        deps[fn] = sorted(d)
+    return names, deps
+
+
+def _script_closure(shell, names, deps):
+    refs = set()
+    for line in shell.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        refs.update(re.findall(r"scripts/([A-Za-z0-9_.\-]+)", line))
+    refs &= names
+    out = set()
+    stack = list(refs)
+    while stack:
+        x = stack.pop()
+        if x in out:
+            continue
+        out.add(x)
+        stack.extend(deps.get(x, ()))
+    return out
+
+
 class StrictShellGuardTests(unittest.TestCase):
     """Static guard: every rule shell is strict and scratch-safe."""
 
     def offenders(self, rules):
         bad = []
+        names, deps = _script_graph()
         for name, rule in sorted(rules.items()):
             shell = rule["shell"]
             lines = [line.strip() for line in shell.splitlines()
@@ -185,10 +227,13 @@ class StrictShellGuardTests(unittest.TestCase):
                     '. "$ROOT/scripts/resolve_input_path.sh"' not in shell:
                 bad.append("missing-resolver-source:" + name)
             declared_inputs = set(rule.get("input", []))
-            for ref in re.findall(
-                    r'\$ROOT/scripts/([A-Za-z0-9_.\-]+)', shell):
+            for ref in sorted(_script_closure(shell, names, deps)):
                 if "scripts/" + ref not in declared_inputs:
                     bad.append("unlinked-script:%s:%s" % (name, ref))
+            if "work/" in shell and "trap " not in shell:
+                bad.append("no-trap:" + name)
+            if "mktemp" in shell and "trap " not in shell:
+                bad.append("no-trap:" + name)
             if "work/" in shell and "mktemp" not in shell:
                 cleared = bool(re.search(
                     r"rm -rf[^\n]*(?:work/|\$WRK|\$WORK|\$ROOT/work/)", shell))
@@ -286,6 +331,39 @@ class StrictShellGuardTests(unittest.TestCase):
         self.assertIn(
             "unlinked-script:pplace_clustalo_align:resolve_input_path.sh",
             self.offenders(rules))
+
+    def test_mutation_missing_transitive_script_input_is_detected(self):
+        # run_chunked_taxonomy.sh invokes dada2_assign_taxonomy.R and
+        # dada2_add_species.R cwd-relatively.  Dropping the nested script
+        # from dada2_taxonomy's inputs must be flagged even though the rule
+        # shell only names run_chunked_taxonomy.sh.
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = ('    "scripts/dada2_add_species.R",\n'
+                  '    "scripts/dada2_assign_taxonomy.R",\n'
+                  '    "scripts/run_chunked_taxonomy.sh",\n')
+        self.assertIn(needle, text)
+        mutated = text.replace(
+            needle,
+            '    "scripts/dada2_add_species.R",\n'
+            '    "scripts/run_chunked_taxonomy.sh",\n',
+            1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertIn(
+            "unlinked-script:dada2_taxonomy:dada2_assign_taxonomy.R",
+            self.offenders(rules))
+
+    def test_mutation_missing_exit_trap_is_detected(self):
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = "trap cleanup EXIT\n"
+        self.assertIn(needle, text)
+        mutated = text.replace(needle, "", 1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertTrue(any(
+            item.startswith("no-trap:") for item in self.offenders(rules)))
 
 
 if __name__ == "__main__":

@@ -74,9 +74,9 @@ def write_mini_workflow(wf_name, rule_name, shell, inputs, outputs, config):
     return path
 
 
-def rendered_rule(name, cfg):
+def rendered_rule(name, cfg, sample=None):
     rules = harness.load_rules()
-    shell, inputs, outputs = harness.render_rule(rules[name], cfg)
+    shell, inputs, outputs = harness.render_rule(rules[name], cfg, sample=sample)
     return shell, inputs, outputs
 
 
@@ -99,6 +99,14 @@ class EnginePathContractTests(unittest.TestCase):
     def _add_wf(self, path):
         self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
         return path
+
+    def _stub_env(self):
+        stubdir = os.path.join(self.tmp, "stubbin")
+        if not os.path.isdir(stubdir):
+            harness.install_stubs(stubdir)
+        env = dict(os.environ)
+        env["PATH"] = stubdir + os.pathsep + env.get("PATH", "")
+        return env
 
     def test_declared_config_input_relative_absolute_and_tilde_preflight(self):
         rule = "sintax_format_db"
@@ -292,7 +300,8 @@ class EnginePathContractTests(unittest.TestCase):
             "cutadapt-summary-wd", "cutadapt_summary", shell, inputs, outputs,
             {}))
         wd = self._workdir("wd-cadapt-summary")
-        harness.create_inputs(wd, inputs, {})
+        harness.create_inputs(
+            wd, [i for i in inputs if not i.startswith("scripts/")], {})
         env = dict(os.environ)
         env["PATH"] = stubdir + os.pathsep + env.get("PATH", "")
         rc, log = run_engine(
@@ -301,8 +310,138 @@ class EnginePathContractTests(unittest.TestCase):
         self.assertEqual(rc, 0, log[-3000:])
         self.assertTrue(os.path.isfile(os.path.join(wd, outputs[0])))
         link = os.path.join(wd, "scripts", "cutadapt_summary.py")
-        self.assertTrue(os.path.islink(link), "plain script not auto-linked")
+        self.assertTrue(os.path.islink(link), "declared script not linked")
         self.assertTrue(os.path.realpath(link).startswith(REPO + os.sep))
+
+    def test_workdir_nested_scripts_dada2_taxonomy_and_its(self):
+        env = self._stub_env()
+        cases = [
+            (
+                "dada2_taxonomy",
+                {"dada_assign_chunksize": 2},
+                {
+                    "results/dada2/ASV_seqs.fasta":
+                        ">ASV_1\nACGT\n>ASV_2\nACGT\n",
+                    "intermediates/dada2/assignTaxonomy.fna": ">db\nACGT\n",
+                    "intermediates/dada2/addSpecies.fna": ">db\nACGT\n",
+                },
+                ["run_chunked_taxonomy.sh", "dada2_assign_taxonomy.R",
+                 "dada2_add_species.R"],
+            ),
+            (
+                "dada2_taxonomy_its",
+                {"cut_its": "full", "dada_assign_chunksize": 2},
+                {
+                    "intermediates/dada2/ASV_ITS_seqs.len.fasta":
+                        ">ASV_1\nITS1\n>ASV_2\nITS2\n",
+                    "results/dada2/ASV_seqs.fasta":
+                        ">ASV_1\nFULL1\n>ASV_2\nFULL2\n>ASV_3\nFULL3\n",
+                    "intermediates/dada2/assignTaxonomy.fna": ">db\nACGT\n",
+                    "intermediates/dada2/addSpecies.fna": ">db\nACGT\n",
+                },
+                ["run_chunked_taxonomy.sh", "dada2_assign_taxonomy.R",
+                 "dada2_add_species.R", "add_full_sequence_to_taxfile.R"],
+            ),
+        ]
+        for name, changes, contents, needed in cases:
+            with self.subTest(rule=name):
+                cfg = copy.deepcopy(self.cfg)
+                cfg.update(changes)
+                shell, inputs, outputs = rendered_rule(name, cfg)
+                wf = self._add_wf(write_mini_workflow(
+                    name + "-wd", name, shell, inputs, outputs, changes))
+                wd = self._workdir("wd-" + name)
+                harness.create_inputs(
+                    wd, [i for i in inputs if not i.startswith("scripts/")],
+                    contents)
+                rc, log = run_engine(
+                    ["run", wf, "--skip-env-setup", "--no-report-snapshot",
+                     "--workdir", wd], env=env)
+                self.assertEqual(rc, 0, log[-3000:])
+                for rel in outputs:
+                    path = os.path.join(wd, rel)
+                    self.assertTrue(os.path.isfile(path), rel)
+                    self.assertGreater(os.path.getsize(path), 0, rel)
+                for script in needed:
+                    link = os.path.join(wd, "scripts", script)
+                    self.assertTrue(os.path.islink(link),
+                                    "nested script not linked: " + script)
+                    self.assertTrue(
+                        os.path.realpath(link).startswith(REPO + os.sep))
+                self.assertFalse(
+                    os.path.isdir(os.path.join(wd, "work", name)),
+                    "rule scratch dir not cleaned: " + name)
+
+    def test_workdir_representative_rule_classes(self):
+        env = self._stub_env()
+        # cutadapt: mktemp scratch, atomic publish, revcomp script linked
+        cfg = copy.deepcopy(self.cfg)
+        shell, inputs, outputs = rendered_rule("cutadapt", cfg, sample="S1")
+        wf = self._add_wf(write_mini_workflow(
+            "cutadapt-wd", "cutadapt", shell, inputs, outputs, {}))
+        wd = self._workdir("wd-cutadapt")
+        harness.create_inputs(
+            wd, [i for i in inputs if not i.startswith("scripts/")], {})
+        rc, log = run_engine(
+            ["run", wf, "--skip-env-setup", "--no-report-snapshot",
+             "--workdir", wd], env=env)
+        self.assertEqual(rc, 0, log[-3000:])
+        for rel in outputs:
+            self.assertTrue(os.path.isfile(os.path.join(wd, rel)), rel)
+        self.assertEqual(
+            [d for d in os.listdir(os.path.join(wd, "work"))
+             if d.startswith(".cutadapt.")], [])
+        self.assertTrue(os.path.islink(
+            os.path.join(wd, "scripts", "revcomp.py")))
+
+        # pplace_clustalo_align: resolver + clustalo stub
+        aln = os.path.join(self.tmp, "ref.aln.fa")
+        with open(aln, "w") as fh:
+            fh.write(">ref\nACGT\n")
+        cfg = copy.deepcopy(self.cfg)
+        cfg["pplace_aln"] = aln
+        shell, inputs, outputs = rendered_rule("pplace_clustalo_align", cfg)
+        wf = self._add_wf(write_mini_workflow(
+            "pplace-wd", "pplace_clustalo_align", shell, inputs, outputs,
+            {"pplace_aln": aln}))
+        wd = self._workdir("wd-pplace")
+        harness.create_inputs(
+            wd, [i for i in inputs if not i.startswith("scripts/")],
+            {"results/dada2/ASV_seqs.fasta": ">q\nACGT\n"})
+        rc, log = run_engine(
+            ["run", wf, "--skip-env-setup", "--no-report-snapshot",
+             "--workdir", wd], env=env)
+        self.assertEqual(rc, 0, log[-3000:])
+        self.assertTrue(os.path.isfile(os.path.join(wd, outputs[0])))
+        self.assertTrue(os.path.islink(
+            os.path.join(wd, "scripts", "resolve_input_path.sh")))
+
+        # qiime2_metadata_categories: plain R scripts + metadata input
+        meta = os.path.join(self.tmp, "meta.tsv")
+        with open(meta, "w") as fh:
+            fh.write("sample\tgroup\nS1\tA\n")
+        cfg = copy.deepcopy(self.cfg)
+        cfg["metadata_file"] = meta
+        shell, inputs, outputs = rendered_rule(
+            "qiime2_metadata_categories", cfg)
+        wf = self._add_wf(write_mini_workflow(
+            "q2meta-wd", "qiime2_metadata_categories", shell, inputs,
+            outputs, {"metadata_file": meta}))
+        wd = self._workdir("wd-q2meta")
+        harness.create_inputs(
+            wd, [i for i in inputs if not i.startswith("scripts/")], {})
+        rc, log = run_engine(
+            ["run", wf, "--skip-env-setup", "--no-report-snapshot",
+             "--workdir", wd], env=env)
+        self.assertEqual(rc, 0, log[-3000:])
+        for rel in outputs:
+            path = os.path.join(wd, rel)
+            self.assertTrue(os.path.isfile(path), rel)
+            with open(path) as fh:
+                self.assertIn("group", fh.read())
+        for script in ("metadata_all.r", "metadata_pairwise.r"):
+            self.assertTrue(os.path.islink(
+                os.path.join(wd, "scripts", script)), script)
 
 
 if __name__ == "__main__":

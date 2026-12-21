@@ -319,12 +319,24 @@ output = [
 ]
 shell = '''
 set -euo pipefail
+ROOT="$PWD"
 if [ "{config.illumina_pe_readthrough}" = "true" ] && { [ -z "{config.primer_fwd}" ] || [ -z "{config.primer_rev}" ]; }; then
     echo "ERROR: illumina_pe_readthrough requires non-empty primer_fwd and primer_rev" >&2
     exit 1
 fi
-mkdir -p work/cutadapt results/cutadapt intermediates/cutadapt
-rm -f work/cutadapt/{sample}.basic_1.fastq.gz work/cutadapt/{sample}.basic_2.fastq.gz {output[0]} {output[1]} {output[2]}
+mkdir -p "$ROOT/work" "$ROOT/results/cutadapt" "$ROOT/intermediates/cutadapt"
+SCRATCH=$(mktemp -d "$ROOT/work/.cutadapt.{sample}.XXXXXX")
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
 args=""
 if [ -n "{config.primer_fwd}" ]; then args="$args -g {config.primer_fwd}"; fi
 if [ -n "{config.primer_rev}" ]; then args="$args -G {config.primer_rev}"; fi
@@ -333,8 +345,10 @@ if [ -n "{config.primer_rev}" ]; then args="$args -G {config.primer_rev}"; fi
 # emptied the fixture — 20-byte gzips, DADA2 saw zero reads).
 DISCARD=""
 if [ -n "$args" ]; then DISCARD="--discard-untrimmed"; fi
-# basic pass (upstream CUTADAPT_BASIC); outputs land in the shared workdir
-cutadapt --cores {threads} --minimum-length 1 -O {config.cutadapt_min_overlap} -e {config.cutadapt_max_error_rate} $args $DISCARD -o work/cutadapt/{sample}.basic_1.fastq.gz -p work/cutadapt/{sample}.basic_2.fastq.gz {input[0]} {input[1]} > {output[2]}
+# basic pass (upstream CUTADAPT_BASIC) in per-run scratch; outputs are
+# validated then published atomically so a failed tool cannot leave a
+# 0-byte declared log/output.
+cutadapt --cores {threads} --minimum-length 1 -O {config.cutadapt_min_overlap} -e {config.cutadapt_max_error_rate} $args $DISCARD -o "$SCRATCH/basic_1.fastq.gz" -p "$SCRATCH/basic_2.fastq.gz" {input[0]} {input[1]} > "$SCRATCH/basic.log"
 # illumina_pe_readthrough: second read-through pass removes the reverse-complement
 # primers from the trimmed reads (upstream CUTADAPT_READTHROUGH,
 # ext.args -a primer_rev_revcomp -A primer_fwd_revcomp); DADA2 then runs
@@ -346,12 +360,20 @@ if [ "{config.illumina_pe_readthrough}" = "true" ]; then
         echo "ERROR: revcomp produced an empty primer" >&2
         exit 1
     fi
-    cutadapt --cores {threads} --minimum-length 1 -O {config.cutadapt_min_overlap} -e {config.cutadapt_max_error_rate} -a "$RV_REVCOMP" -A "$FW_REVCOMP" -o {output[0]} -p {output[1]} work/cutadapt/{sample}.basic_1.fastq.gz work/cutadapt/{sample}.basic_2.fastq.gz >> {output[2]}
+    cutadapt --cores {threads} --minimum-length 1 -O {config.cutadapt_min_overlap} -e {config.cutadapt_max_error_rate} -a "$RV_REVCOMP" -A "$FW_REVCOMP" -o "$SCRATCH/final_1.fastq.gz" -p "$SCRATCH/final_2.fastq.gz" "$SCRATCH/basic_1.fastq.gz" "$SCRATCH/basic_2.fastq.gz" >> "$SCRATCH/basic.log"
 else
-    mv work/cutadapt/{sample}.basic_1.fastq.gz {output[0]}
-    mv work/cutadapt/{sample}.basic_2.fastq.gz {output[1]}
+    cp "$SCRATCH/basic_1.fastq.gz" "$SCRATCH/final_1.fastq.gz"
+    cp "$SCRATCH/basic_2.fastq.gz" "$SCRATCH/final_2.fastq.gz"
 fi
-[ -s {output[0]} ] && [ -s {output[1]} ] && [ -f {output[2]} ] || { echo "ERROR: cutadapt outputs missing/empty" >&2; exit 1; }
+[ -s "$SCRATCH/final_1.fastq.gz" ] && [ -s "$SCRATCH/final_2.fastq.gz" ] && [ -f "$SCRATCH/basic.log" ] || { echo "ERROR: cutadapt outputs missing/empty" >&2; exit 1; }
+cp "$SCRATCH/final_1.fastq.gz" "$ROOT/{output[0]}.tmp.$$"
+cp "$SCRATCH/final_2.fastq.gz" "$ROOT/{output[1]}.tmp.$$"
+cp "$SCRATCH/basic.log" "$ROOT/{output[2]}.tmp.$$"
+mv -f "$ROOT/{output[0]}.tmp.$$" "$ROOT/{output[0]}"
+mv -f "$ROOT/{output[1]}.tmp.$$" "$ROOT/{output[1]}"
+mv -f "$ROOT/{output[2]}.tmp.$$" "$ROOT/{output[2]}"
+[ -s "$ROOT/{output[0]}" ] && [ -s "$ROOT/{output[1]}" ] && [ -f "$ROOT/{output[2]}" ] || { echo "ERROR: published cutadapt outputs missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["trimming"]
 
@@ -369,7 +391,7 @@ memory = "6G"
 [[rules]]
 name = "cutadapt_summary"
 description = "Summarize cutadapt trimming stats from all log files"
-input = []
+input = ["scripts/cutadapt_summary.py"]
 expand_inputs = [
     { pattern = "results/cutadapt/{sample}.trimmed.cutadapt.log", variables = { sample = "config.samples_list" } },
 ]
@@ -388,7 +410,14 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-python3 scripts/cutadapt_summary.py paired_end {input} > "$ROOT/{output[0]}.tmp.$$"
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+python3 scripts/cutadapt_summary.py paired_end "${DATA_INPUTS[@]}" > "$ROOT/{output[0]}.tmp.$$"
 [ -s "$ROOT/{output[0]}.tmp.$$" ] || { echo "ERROR: cutadapt_summary produced empty output" >&2; exit 1; }
 mv -f "$ROOT/{output[0]}.tmp.$$" "$ROOT/{output[0]}"
 PUBLISH_OK=1
@@ -446,7 +475,7 @@ memory = "1G"
 [[rules]]
 name = "dada2_quality_fw"
 description = "DADA2 plotQualityProfile on forward trimmed reads"
-input = []
+input = ["scripts/dada2_quality.R"]
 expand_inputs = [
     { pattern = "intermediates/cutadapt/{sample}.trimmed_1.trim.fastq.gz", variables = { sample = "config.samples_list" } },
 ]
@@ -470,7 +499,14 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript scripts/dada2_quality.R FW results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_quality.R FW results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' "${DATA_INPUTS[@]}"
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_fw did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -486,7 +522,7 @@ memory = "3G"
 [[rules]]
 name = "dada2_quality_rv"
 description = "DADA2 plotQualityProfile on reverse trimmed reads"
-input = []
+input = ["scripts/dada2_quality.R"]
 expand_inputs = [
     { pattern = "intermediates/cutadapt/{sample}.trimmed_2.trim.fastq.gz", variables = { sample = "config.samples_list" } },
 ]
@@ -510,7 +546,14 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript scripts/dada2_quality.R RV results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_quality.R RV results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' "${DATA_INPUTS[@]}"
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_rv did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -530,19 +573,32 @@ memory = "3G"
 [[rules]]
 name = "trunclen_fw"
 description = "Find truncation length for forward reads (0 under illumina_pe_readthrough)"
-input = ["intermediates/dada2/QC/FW_qual_stats.tsv"]
+input = ["intermediates/dada2/QC/FW_qual_stats.tsv", "scripts/trunclen.py"]
 output = ["intermediates/dada2/trunclenf.txt"]
 shell = '''
 set -euo pipefail
-mkdir -p work/trunclen_fw intermediates/dada2
-rm -f {output[0]} work/trunclen_fw/trunclenf.txt
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -f "$ROOT/{output[0]}"
+    fi
+    rm -rf "$ROOT/work/trunclen_fw"
+    return "$status"
+}
+trap cleanup EXIT
+mkdir -p "$ROOT/work/trunclen_fw" "$ROOT/intermediates/dada2"
+rm -f "$ROOT/{output[0]}" "$ROOT/work/trunclen_fw/trunclenf.txt"
 if [ "{config.illumina_pe_readthrough}" = "true" ]; then
-    echo 0 > work/trunclen_fw/trunclenf.txt
+    echo 0 > "$ROOT/work/trunclen_fw/trunclenf.txt"
 else
-    python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > work/trunclen_fw/trunclenf.txt
+    python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > "$ROOT/work/trunclen_fw/trunclenf.txt"
 fi
-[ -s work/trunclen_fw/trunclenf.txt ] || { echo "ERROR: trunclen output missing/empty" >&2; exit 1; }
-mv work/trunclen_fw/trunclenf.txt {output[0]}
+[ -s "$ROOT/work/trunclen_fw/trunclenf.txt" ] || { echo "ERROR: trunclen output missing/empty" >&2; exit 1; }
+mv "$ROOT/work/trunclen_fw/trunclenf.txt" "$ROOT/{output[0]}"
+[ -s "$ROOT/{output[0]}" ] || { echo "ERROR: published trunclen output missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["dada2"]
 
@@ -556,19 +612,32 @@ memory = "1G"
 [[rules]]
 name = "trunclen_rv"
 description = "Find truncation length for reverse reads (0 under illumina_pe_readthrough)"
-input = ["intermediates/dada2/QC/RV_qual_stats.tsv"]
+input = ["intermediates/dada2/QC/RV_qual_stats.tsv", "scripts/trunclen.py"]
 output = ["intermediates/dada2/trunclenr.txt"]
 shell = '''
 set -euo pipefail
-mkdir -p work/trunclen_rv intermediates/dada2
-rm -f {output[0]} work/trunclen_rv/trunclenr.txt
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -f "$ROOT/{output[0]}"
+    fi
+    rm -rf "$ROOT/work/trunclen_rv"
+    return "$status"
+}
+trap cleanup EXIT
+mkdir -p "$ROOT/work/trunclen_rv" "$ROOT/intermediates/dada2"
+rm -f "$ROOT/{output[0]}" "$ROOT/work/trunclen_rv/trunclenr.txt"
 if [ "{config.illumina_pe_readthrough}" = "true" ]; then
-    echo 0 > work/trunclen_rv/trunclenr.txt
+    echo 0 > "$ROOT/work/trunclen_rv/trunclenr.txt"
 else
-    python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > work/trunclen_rv/trunclenr.txt
+    python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > "$ROOT/work/trunclen_rv/trunclenr.txt"
 fi
-[ -s work/trunclen_rv/trunclenr.txt ] || { echo "ERROR: trunclen output missing/empty" >&2; exit 1; }
-mv work/trunclen_rv/trunclenr.txt {output[0]}
+[ -s "$ROOT/work/trunclen_rv/trunclenr.txt" ] || { echo "ERROR: trunclen output missing/empty" >&2; exit 1; }
+mv "$ROOT/work/trunclen_rv/trunclenr.txt" "$ROOT/{output[0]}"
+[ -s "$ROOT/{output[0]}" ] || { echo "ERROR: published trunclen output missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["dada2"]
 
@@ -594,6 +663,7 @@ input = [
     "intermediates/cutadapt/{sample}.trimmed_2.trim.fastq.gz",
     "intermediates/dada2/trunclenf.txt",
     "intermediates/dada2/trunclenr.txt",
+    "scripts/dada2_filter_and_trim.R",
 ]
 output = [
     "intermediates/dada2/{sample}_1.filt.fastq.gz",
@@ -634,7 +704,7 @@ memory = "3G"
 [[rules]]
 name = "dada2_quality_fw_preprocessed"
 description = "DADA2 plotQualityProfile on forward filtered reads"
-input = []
+input = ["scripts/dada2_quality.R"]
 expand_inputs = [
     { pattern = "intermediates/dada2/{sample}_1.filt.fastq.gz", variables = { sample = "config.samples_list" } },
 ]
@@ -658,7 +728,14 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript scripts/dada2_quality.R FW_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_quality.R FW_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' "${DATA_INPUTS[@]}"
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_fw_preprocessed did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -674,7 +751,7 @@ memory = "3G"
 [[rules]]
 name = "dada2_quality_rv_preprocessed"
 description = "DADA2 plotQualityProfile on reverse filtered reads"
-input = []
+input = ["scripts/dada2_quality.R"]
 expand_inputs = [
     { pattern = "intermediates/dada2/{sample}_2.filt.fastq.gz", variables = { sample = "config.samples_list" } },
 ]
@@ -698,7 +775,14 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript scripts/dada2_quality.R RV_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_quality.R RV_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' "${DATA_INPUTS[@]}"
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_rv_preprocessed did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -718,7 +802,7 @@ memory = "3G"
 [[rules]]
 name = "dada2_err"
 description = "DADA2 learnErrors error models for forward and reverse reads"
-input = []
+input = ["scripts/dada2_learn_errors.R"]
 expand_inputs = [
     { pattern = "intermediates/dada2/{sample}_1.filt.fastq.gz", variables = { sample = "config.samples_list" } },
     { pattern = "intermediates/dada2/{sample}_2.filt.fastq.gz", variables = { sample = "config.samples_list" } },
@@ -749,7 +833,14 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript scripts/dada2_learn_errors.R {config.run_id} intermediates/dada2 results/dada2/QC results/dada2/QC/svg results/dada2/args results/dada2/log {config.seed} {threads} {config.quality_type} {input}
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_learn_errors.R {config.run_id} intermediates/dada2 results/dada2/QC results/dada2/QC/svg results/dada2/args results/dada2/log {config.seed} {threads} {config.quality_type} "${DATA_INPUTS[@]}"
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_err did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -777,6 +868,9 @@ description = "DADA2 core denoising: dada, mergePairs, makeSequenceTable"
 input = [
     "intermediates/dada2/{config.run_id}_1.err.rds",
     "intermediates/dada2/{config.run_id}_2.err.rds",
+    "scripts/consensus_merge.R",
+    "scripts/dada2_denoise.R",
+    "scripts/filtered_pairs.R",
 ]
 expand_inputs = [
     { pattern = "intermediates/dada2/{sample}_1.filt.fastq.gz", variables = { sample = "config.samples_list" } },
@@ -795,7 +889,14 @@ retries = 3
 shell = '''
 set -euo pipefail
 rm -f {output[0]} {output[1]} {output[2]} {output[3]} {output[4]} {output[5]} {output[6]}
-Rscript scripts/dada2_denoise.R {config.run_id} intermediates/dada2 results/dada2/log results/dada2/args {input[0]} {input[1]} {config.seed} {config.quality_type} {threads} {config.mergepairs_strategy} {config.sample_inference} {config.mergepairs_consensus_match} {config.mergepairs_consensus_mismatch} {config.mergepairs_consensus_gap} {config.mergepairs_consensus_minoverlap} {config.mergepairs_consensus_maxmismatch} {config.mergepairs_consensus_percentile_cutoff} {input}
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_denoise.R {config.run_id} intermediates/dada2 results/dada2/log results/dada2/args {input[0]} {input[1]} {config.seed} {config.quality_type} {threads} {config.mergepairs_strategy} {config.sample_inference} {config.mergepairs_consensus_match} {config.mergepairs_consensus_mismatch} {config.mergepairs_consensus_gap} {config.mergepairs_consensus_minoverlap} {config.mergepairs_consensus_maxmismatch} {config.mergepairs_consensus_percentile_cutoff} "${DATA_INPUTS[@]}"
 '''
 tags = ["dada2", "denoising"]
 
@@ -813,7 +914,7 @@ time_limit = "48h"
 [[rules]]
 name = "dada2_rmchimera"
 description = "DADA2 removeBimeraDenovo on the sequence table"
-input = ["intermediates/dada2/{config.run_id}.seqtab.rds"]
+input = ["intermediates/dada2/{config.run_id}.seqtab.rds", "scripts/dada2_remove_chimera.R"]
 output = [
     "intermediates/dada2/{config.run_id}.ASVtable.rds",
     "results/dada2/args/removeBimeraDenovo.args.txt",
@@ -858,6 +959,8 @@ input = [
     # post-chimera table: dada2_rmchimera writes .ASVtable.rds; the
     # pre-chimera .seqtab.rds must NOT be used for the nonchim column
     "intermediates/dada2/{config.run_id}.ASVtable.rds",
+    "scripts/dada2_stats_helpers.R",
+    "scripts/dada2_track_stats.R",
 ]
 expand_inputs = [
     { pattern = "intermediates/dada2/{sample}.filter_stats.tsv", variables = { sample = "config.samples_list" } },
@@ -877,7 +980,14 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript scripts/dada2_track_stats.R {config.run_id} {output[0]} {input}
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_track_stats.R {config.run_id} {output[0]} "${DATA_INPUTS[@]}"
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_stats did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -900,6 +1010,7 @@ description = "Combine stats files and generate the ASV table, ASV fasta and RDS
 input = [
     "results/dada2/{config.run_id}.stats.tsv",
     "intermediates/dada2/{config.run_id}.ASVtable.rds",
+    "scripts/dada2_merge.R",
 ]
 output = [
     "results/dada2/DADA2_stats.tsv",
@@ -1157,7 +1268,7 @@ memory = "3G"
 [[rules]]
 name = "merge_stats"
 description = "Merge cutadapt and DADA2 statistics into overall_summary.tsv"
-input = ["results/cutadapt/cutadapt_summary.tsv", "results/dada2/DADA2_stats.tsv"]
+input = ["results/cutadapt/cutadapt_summary.tsv", "results/dada2/DADA2_stats.tsv", "scripts/merge_stats.R"]
 output = ["results/overall_summary.tsv"]
 shell = '''
 set -euo pipefail
@@ -1194,7 +1305,7 @@ memory = "1G"
 name = "download_taxonomy_db"
 description = "Download the SBDI-GTDB reference database files (assignTaxonomy + addSpecies)"
 when = "!config.skip_taxonomy && !config.skip_dada_taxonomy"
-input = []
+input = ["scripts/download_verified_gz.sh"]
 output = [
     "intermediates/dada2/db/64711203.fna.gz",
     "intermediates/dada2/db/64711218.fna.gz",
@@ -1307,6 +1418,9 @@ input = [
     "results/dada2/ASV_seqs.fasta",
     "intermediates/dada2/assignTaxonomy.fna",
     "intermediates/dada2/addSpecies.fna",
+    "scripts/dada2_add_species.R",
+    "scripts/dada2_assign_taxonomy.R",
+    "scripts/run_chunked_taxonomy.sh",
 ]
 output = [
     "results/dada2/ASV_tax.sbdi-gtdb_R11-RS232-1.tsv",
@@ -1316,11 +1430,24 @@ output = [
 ]
 shell = '''
 set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f"; done
+    fi
+    rm -rf "$ROOT/work/dada2_taxonomy"
+    return "$status"
+}
+trap cleanup EXIT
 rm -f {output[0]} {output[1]} {output[2]} {output[3]}
 bash scripts/run_chunked_taxonomy.sh {input[0]} ASV_seqs work/dada2_taxonomy .ASV_tax.sbdi-gtdb_R11-RS232-1 {input[1]} {input[2]} "{config.dada_assign_taxlevels}" {config.seed} {threads} {config.dada_min_boot} {config.dada_taxonomy_rc} {config.dada_addspecies_allowmultiple} {config.dada_assign_chunksize} {output[0]} {output[1]}
 mkdir -p results/dada2/args
 printf 'assignTaxonomy\\tminBoot = {config.dada_min_boot},tryRC = {config.dada_taxonomy_rc}\\ntaxlevels\\tc("{config.dada_assign_taxlevels}")\\nseed\\t{config.seed}\\n' > {output[2]}
 printf 'addSpecies\\tn = 1e5,tryRC = {config.dada_taxonomy_rc}\\ntaxlevels\\tc("{config.dada_assign_taxlevels}")\\nseed\\t{config.seed}\\n' > {output[3]}
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_taxonomy did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
 '''
 tags = ["dada2", "taxonomy"]
 
@@ -1353,6 +1480,10 @@ input = [
     "results/dada2/ASV_seqs.fasta",
     "intermediates/dada2/assignTaxonomy.fna",
     "intermediates/dada2/addSpecies.fna",
+    "scripts/add_full_sequence_to_taxfile.R",
+    "scripts/dada2_add_species.R",
+    "scripts/dada2_assign_taxonomy.R",
+    "scripts/run_chunked_taxonomy.sh",
 ]
 output = [
     "results/dada2/ASV_tax.sbdi-gtdb_R11-RS232-1.tsv",
@@ -1369,6 +1500,7 @@ cleanup() {
     if [ "${PUBLISH_OK:-0}" != "1" ]; then
         rm -f "$ROOT/{output[0]}" "$ROOT/{output[1]}" "$ROOT/{output[2]}" "$ROOT/{output[3]}"
     fi
+    rm -rf "$ROOT/work/dada2_taxonomy_its"
     return "$status"
 }
 trap cleanup EXIT
@@ -1581,7 +1713,7 @@ memory = "3G"
 name = "qiime2_intax"
 description = "Import DADA2 taxonomy into QIIME2 FeatureData[Taxonomy]"
 when = "!config.skip_qiime && !config.skip_taxonomy && !config.skip_dada_taxonomy && config.run_qiime2 && config.qiime_ref_taxonomy == \"\" && config.qiime_classifier == \"\" && (config.pplace_tree == \"\" || config.pplace_taxonomy == \"\") && config.sidle_ref_tax_custom == \"\""
-input = ["results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv"]
+input = ["results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv", "scripts/parse_dada2_taxonomy.r", "scripts/rank_columns.R"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
 set -euo pipefail
@@ -1626,7 +1758,7 @@ memory = "3G"
 name = "qiime2_intax_pplace"
 description = "Import phylogenetic-placement taxonomy into QIIME2 FeatureData[Taxonomy]"
 when = "config.pplace_tree != \"\" && config.pplace_taxonomy != \"\" && config.run_qiime2 && !config.skip_qiime && !config.skip_taxonomy && config.sidle_ref_tax_custom == \"\""
-input = ["results/pplace/{config.pplace_name}.taxonomy.tsv"]
+input = ["results/pplace/{config.pplace_name}.taxonomy.tsv", "scripts/parse_dada2_taxonomy.r", "scripts/rank_columns.R"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
 set -euo pipefail
@@ -1665,7 +1797,7 @@ memory = "3G"
 name = "qiime2_intax_sintax"
 description = "Import SINTAX taxonomy into QIIME2 FeatureData[Taxonomy]"
 when = "config.sintax_ref_tax_custom != \"\" && config.run_qiime2 && !config.skip_qiime && !config.skip_taxonomy && (config.pplace_tree == \"\" || config.pplace_taxonomy == \"\") && config.skip_dada_taxonomy && config.sidle_ref_tax_custom == \"\""
-input = ["results/sintax/ASV_tax.sintax_format.tsv"]
+input = ["results/sintax/ASV_tax.sintax_format.tsv", "scripts/parse_dada2_taxonomy.r", "scripts/rank_columns.R"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
 set -euo pipefail
@@ -1746,7 +1878,7 @@ memory = "3G"
 name = "qiime2_intax_vsearch_lca"
 description = "Import VSEARCH LCA taxonomy into QIIME2 FeatureData[Taxonomy]"
 when = "config.vsearch_lca_ref_tax_custom != \"\" && config.run_qiime2 && !config.skip_qiime && !config.skip_taxonomy && (config.pplace_tree == \"\" || config.pplace_taxonomy == \"\") && config.skip_dada_taxonomy && config.sintax_ref_tax_custom == \"\" && config.kraken2_ref_tax_custom == \"\" && config.qiime_ref_taxonomy == \"\" && config.qiime_classifier == \"\" && config.sidle_ref_tax_custom == \"\""
-input = ["results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv"]
+input = ["results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv", "scripts/parse_dada2_taxonomy.r", "scripts/rank_columns.R"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
 set -euo pipefail
@@ -1848,7 +1980,7 @@ memory = "3G"
 name = "qiime2_metadata_categories"
 description = "Select metadata categories for QIIME2 diversity and ANCOM"
 when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && (config.ancom || config.ancombc || config.ancombc2 || !config.skip_diversity_indices)"
-input = ["{config.metadata_file}"]
+input = ["{config.metadata_file}", "scripts/metadata_all.r", "scripts/metadata_pairwise.r"]
 output = [
     "intermediates/qiime2/categories_all.txt",
     "intermediates/qiime2/categories_pairwise.txt",
@@ -1986,6 +2118,7 @@ input = [
     "intermediates/qiime2/table.qza",
     "intermediates/qiime2/rooted-tree.qza",
     "results/overall_summary.tsv",
+    "scripts/count_table_minmax_reads.py",
 ]
 output = [
     "results/qiime2/alpha-rarefaction/index.html",
@@ -2045,6 +2178,7 @@ input = [
     "intermediates/qiime2/table.qza",
     "intermediates/qiime2/rooted-tree.qza",
     "results/overall_summary.tsv",
+    "scripts/count_table_minmax_reads.py",
 ]
 output = [
     "intermediates/qiime2/diversity_core/bray_curtis_distance_matrix.qza",
@@ -3823,9 +3957,19 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -rf "$ROOT/work/summary_report"
+        rm -f "$ROOT/results/summary_report/summary_report.html" "$ROOT/results/summary_report/summary_report.html.tmp.$$"
+    fi
+    return "$status"
+}
+trap cleanup EXIT
 rm -rf work/summary_report
 mkdir -p work/summary_report/xdgconfig results/summary_report
-rm -f results/summary_report/summary_report.html
+rm -f results/summary_report/summary_report.html results/summary_report/summary_report.html.tmp.$$
 cp {input[0]} work/summary_report/template.Rmd
 cp {input[1]} work/summary_report/nf-core_style.css
 cp {input[2]} work/summary_report/nf-core-ampliseq_logo_light_long.png
@@ -3926,7 +4070,10 @@ file.copy("./template.Rmd", "./template_copy.Rmd", overwrite = TRUE)
 rmarkdown::render("template_copy.Rmd", output_file = "summary_report.html", params = list(${params_string}), envir = new.env())
 REOF
 [ -s summary_report.html ] || { echo "ERROR: summary_report.html missing/empty" >&2; exit 1; }
-cp summary_report.html "$ROOT/results/summary_report/summary_report.html"
+cp summary_report.html "$ROOT/results/summary_report/summary_report.html.tmp.$$"
+mv -f "$ROOT/results/summary_report/summary_report.html.tmp.$$" "$ROOT/results/summary_report/summary_report.html"
+[ -s "$ROOT/results/summary_report/summary_report.html" ] || { echo "ERROR: published summary_report.html missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 

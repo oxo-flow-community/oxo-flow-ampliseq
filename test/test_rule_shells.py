@@ -104,6 +104,20 @@ class RuleShellTests(unittest.TestCase):
                                  workspace_files={stale_rel: "999\n"})
             self.assertNotEqual(res3["rc"], 0)
             self.assertFalse(os.path.exists(os.path.join(res3["root"], stale_rel)))
+            scratch_name = "trunclen_fw" if name == "trunclen_fw" else "trunclen_rv"
+            self.assertFalse(os.path.isdir(os.path.join(
+                res3["root"], "work", scratch_name)), scratch_name)
+            # Mutation: dropping the EXIT trap leaves the scratch file/dir.
+            mutated = copy.deepcopy(self.rules[name])
+            mutated["shell"] = mutated["shell"].replace(
+                "trap cleanup EXIT\n", "")
+            self.assertNotIn("trap cleanup EXIT", mutated["shell"])
+            res_mut = self.run_rule(
+                name, cfg=self.cfg, fail_cmd="trunclen.py",
+                workspace_files={stale_rel: "999\n"}, rule_override=mutated)
+            self.assertNotEqual(res_mut["rc"], 0)
+            self.assertTrue(os.path.isdir(os.path.join(
+                res_mut["root"], "work", scratch_name)))
 
         # filtntrim consumes declared trunclen inputs and forces 0 on readthrough
         contents = {
@@ -158,6 +172,35 @@ class RuleShellTests(unittest.TestCase):
         self.assertNotEqual(res["rc"], 0)
         self.assertIn("requires non-empty primer_fwd", res["err"])
         self.assertNotIn("cutadapt ", res["log"])
+
+        # tool failure on rerun: stale/0-byte declared outputs are removed and
+        # the per-run scratch dir is cleaned.
+        outputs = self._outputs("cutadapt", sample="S1")
+        res_fail = self.run_rule(
+            "cutadapt", instance={"sample": "S1"}, fail_cmd="cutadapt",
+            workspace_files=self._seed(outputs))
+        self.assertNotEqual(res_fail["rc"], 0)
+        for rel in outputs:
+            self.assertFalse(
+                os.path.exists(os.path.join(res_fail["root"], rel)), rel)
+        self._assert_work_empty(res_fail["root"])
+
+        # Mutation: restore the old direct `> declared_log` redirection and
+        # drop the EXIT trap; a failing tool then leaves a 0-byte declared
+        # output, which the assertions above catch.
+        mutated = copy.deepcopy(self.rules["cutadapt"])
+        mutated["shell"] = mutated["shell"].replace(
+            "trap cleanup EXIT\n", "").replace(
+            '> "$SCRATCH/basic.log"', '> "$ROOT/{output[2]}"', 1)
+        self.assertIn('> "$ROOT/{output[2]}"', mutated["shell"])
+        res_mut = self.run_rule(
+            "cutadapt", instance={"sample": "S1"}, fail_cmd="cutadapt",
+            rule_override=mutated, workspace_files=self._seed(outputs))
+        self.assertNotEqual(res_mut["rc"], 0)
+        log_out = os.path.join(res_mut["root"], outputs[2])
+        self.assertTrue(os.path.exists(log_out),
+                        "mutated shell should leak a 0-byte declared log")
+        self.assertEqual(os.path.getsize(log_out), 0)
 
     def test_denoising_explicit_inputs_and_consensus_args(self):
         res = self.run_rule("dada2_denoising")
@@ -237,6 +280,9 @@ class RuleShellTests(unittest.TestCase):
         )
         self.assertNotEqual(res_fail["rc"], 0)
         self.assertFalse(os.path.exists(os.path.join(res_fail["root"], res_fail["outputs"][0])))
+        self.assertFalse(os.path.isdir(os.path.join(
+            res_fail["root"], "work", "summary_report")),
+            "failed summary_report left its scratch dir behind")
 
     def test_rename_raw_data_files_atomic_and_strict(self):
         raw_cfg = self._cfg(raw_dir="rawdata")
@@ -471,6 +517,60 @@ class RuleShellTests(unittest.TestCase):
         self.assertNotEqual(res_fail["rc"], 0)
         for rel in res_fail["outputs"]:
             self.assertFalse(os.path.exists(os.path.join(res_fail["root"], rel)), rel)
+
+    def test_dada2_taxonomy_scratch_cleanup_success_and_failure(self):
+        cfg = self._cfg(dada_assign_chunksize=2)
+        contents = {
+            "results/dada2/ASV_seqs.fasta": ">ASV_1\nACGT\n>ASV_2\nACGT\n",
+            "intermediates/dada2/assignTaxonomy.fna": ">db\nACGT\n",
+            "intermediates/dada2/addSpecies.fna": ">db\nACGT\n",
+        }
+        outputs = self._outputs("dada2_taxonomy", cfg)
+        res = self.run_rule("dada2_taxonomy", cfg=cfg, contents=contents)
+        self.assertEqual(res["rc"], 0, res["err"])
+        for rel in outputs:
+            self.assertGreater(
+                os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+        self.assertFalse(os.path.isdir(os.path.join(
+            res["root"], "work", "dada2_taxonomy")))
+        res = self.run_rule(
+            "dada2_taxonomy", cfg=cfg, contents=contents,
+            fail_cmd="dada2_assign_taxonomy.R",
+            workspace_files=self._seed(outputs))
+        self.assertNotEqual(res["rc"], 0)
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+        self.assertFalse(os.path.isdir(os.path.join(
+            res["root"], "work", "dada2_taxonomy")))
+
+        cfg_its = self._cfg(cut_its="full", dada_assign_chunksize=2)
+        its_contents = {
+            "intermediates/dada2/ASV_ITS_seqs.len.fasta":
+                ">ASV_1\nITS1\n>ASV_2\nITS2\n",
+            "results/dada2/ASV_seqs.fasta":
+                ">ASV_1\nFULL1\n>ASV_2\nFULL2\n>ASV_3\nFULL3\n",
+            "intermediates/dada2/assignTaxonomy.fna": ">db\nACGT\n",
+            "intermediates/dada2/addSpecies.fna": ">db\nACGT\n",
+        }
+        outputs = self._outputs("dada2_taxonomy_its", cfg_its)
+        res = self.run_rule("dada2_taxonomy_its", cfg=cfg_its,
+                            contents=its_contents)
+        self.assertEqual(res["rc"], 0, res["err"])
+        for rel in outputs:
+            self.assertGreater(
+                os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+        self.assertFalse(os.path.isdir(os.path.join(
+            res["root"], "work", "dada2_taxonomy_its")))
+        # failure in the post-map step still cleans scratch + declared outputs
+        res = self.run_rule(
+            "dada2_taxonomy_its", cfg=cfg_its, contents=its_contents,
+            fail_cmd="add_full_sequence_to_taxfile.R",
+            workspace_files=self._seed(outputs))
+        self.assertNotEqual(res["rc"], 0)
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+        self.assertFalse(os.path.isdir(os.path.join(
+            res["root"], "work", "dada2_taxonomy_its")))
 
     # ---- 2026-12-21 audit hardening tests --------------------------------
     def _outputs(self, name, cfg=None, sample=None, region=None):
@@ -1239,6 +1339,9 @@ class RuleShellTests(unittest.TestCase):
                     self._assert_work_empty(res["root"])
 
     def test_rename_raw_data_files_tilde_and_absolute_raw_dir(self):
+        """Shell-level resolver check for raw_dir (harness bypasses engine
+        preflight; declared raw_dir tilde is rejected by the engine, see
+        test_engine_paths.py)."""
         for form in ("absolute", "tilde"):
             with self.subTest(form=form):
                 tmp = tempfile.mkdtemp(prefix="oxo-raw-%s-" % form)
