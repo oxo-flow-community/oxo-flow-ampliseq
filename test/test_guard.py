@@ -162,5 +162,70 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(failed.returncode, 1, failed.stderr + failed.stdout)
 
 
+import re
+
+import rule_harness as harness
+
+
+class StrictShellGuardTests(unittest.TestCase):
+    """Static guard: every rule shell is strict and scratch-safe."""
+
+    def offenders(self, rules):
+        bad = []
+        for name, rule in sorted(rules.items()):
+            shell = rule["shell"]
+            lines = [line.strip() for line in shell.splitlines()
+                     if line.strip() and not line.strip().startswith("#")]
+            if not lines or lines[0] != "set -euo pipefail":
+                bad.append("strict:" + name)
+            if "work/" in shell and "mktemp" not in shell:
+                cleared = bool(re.search(
+                    r"rm -rf[^\n]*(?:work/|\$WRK|\$WORK|\$ROOT/work/)", shell))
+                if not cleared and "run_chunked_taxonomy.sh" in shell:
+                    cleared = True
+                if not cleared:
+                    cleared = bool(re.search(r"rm -f[^\n]*work/", shell))
+                if not cleared:
+                    bad.append("scratch:" + name)
+            if re.search(r"\$\(\s*ls\b[^)]*\|", shell):
+                bad.append("ls-pipe:" + name)
+        return bad
+
+    def test_all_rules_strict_and_scratch_safe(self):
+        rules = harness.load_rules()
+        self.assertGreaterEqual(len(rules), 100)
+        self.assertEqual(self.offenders(rules), [])
+
+    def test_mutation_missing_strict_mode_is_detected(self):
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        self.assertIn("set -euo pipefail", text)
+        mutated = text.replace("set -euo pipefail", "", 1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertTrue(any(item.startswith("strict:")
+                            for item in self.offenders(rules)))
+
+    def test_mutation_uncleared_work_scratch_is_detected(self):
+        rule = {
+            "demo": {
+                "name": "demo",
+                "shell": "set -euo pipefail\nmkdir -p work/demo\n"
+                         "cp in work/demo/x\ncp work/demo/x out\n",
+            }
+        }
+        self.assertIn("scratch:demo", self.offenders(rule))
+
+    def test_mutation_command_substitution_pipeline_is_detected(self):
+        rule = {
+            "demo": {
+                "name": "demo",
+                "shell": "set -euo pipefail\n"
+                         "cmd \"$(ls results/*.tsv | tr '\\n' ' ')\"\n",
+            }
+        }
+        self.assertIn("ls-pipe:demo", self.offenders(rule))
+
+
 if __name__ == "__main__":
     unittest.main()

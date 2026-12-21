@@ -471,6 +471,495 @@ class RuleShellTests(unittest.TestCase):
         for rel in res_fail["outputs"]:
             self.assertFalse(os.path.exists(os.path.join(res_fail["root"], rel)), rel)
 
+    # ---- 2026-12-21 audit hardening tests --------------------------------
+    def _outputs(self, name, cfg=None, sample=None, region=None):
+        _shell, _inputs, outputs = harness.render_rule(
+            self.rules[name], cfg or self.cfg, sample=sample, region=region)
+        return outputs
+
+    def _seed(self, outputs):
+        return {rel: "STALE\n" for rel in outputs}
+
+    def _assert_work_empty(self, root):
+        work = os.path.join(root, "work")
+        if os.path.isdir(work):
+            self.assertEqual(os.listdir(work), [], "scratch left in work/: %r"
+                             % os.listdir(work))
+
+    def run_with_missing_inputs(self, name, cfg=None, workspace_files=None):
+        cfg = cfg or self.cfg
+        rule = self.rules[name]
+        shell, _inputs, outputs = harness.render_rule(rule, cfg)
+        root = harness.new_workspace()
+        self.addCleanup(shutil.rmtree, root)
+        for rel in outputs:
+            full = os.path.join(root, rel)
+            parent = os.path.dirname(full)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(full, "w") as fh:
+                fh.write("STALE\n")
+        for rel, data in (workspace_files or {}).items():
+            full = os.path.join(root, rel)
+            parent = os.path.dirname(full)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(full, "w") as fh:
+                fh.write(data)
+        log_path = os.path.join(root, "stub.log")
+        open(log_path, "w").close()
+        rc, out, err = harness.run_shell(shell, root, log_path=log_path)
+        return {"root": root, "outputs": outputs, "rc": rc, "err": err}
+
+    def test_dada2_merge_strict_empty_glob_and_failure(self):
+        cfg_run1 = self._cfg(run_id="run1")
+        contents = {
+            "results/dada2/run1.stats.tsv": "stats1\n",
+            "intermediates/dada2/run1.ASVtable.rds": "asv1\n",
+        }
+        res = self.run_rule("dada2_merge", cfg=cfg_run1, contents=contents)
+        self.assertEqual(res["rc"], 0, res["err"])
+        for rel in res["outputs"]:
+            self.assertGreater(os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+        rline = [l for l in res["log"].splitlines() if "dada2_merge.R" in l][0]
+        self.assertIn("run1.stats.tsv", rline)
+        self.assertIn("run1.ASVtable.rds", rline)
+
+        # merge_runs=true with no matching stats: fail closed, never pass empty
+        # arguments to Rscript, remove stale published outputs.
+        cfg_merge = self._cfg(merge_runs=True)
+        outputs = self._outputs("dada2_merge", cfg_merge)
+        res = self.run_with_missing_inputs("dada2_merge", cfg_merge)
+        self.assertNotEqual(res["rc"], 0)
+        self.assertIn("no results/dada2/*.stats.tsv", res["err"])
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+
+        # stats present but no ASV tables: second glob also fails closed
+        res = self.run_with_missing_inputs(
+            "dada2_merge", cfg_merge,
+            workspace_files={"results/dada2/run1.stats.tsv": "stats1\n"})
+        self.assertNotEqual(res["rc"], 0)
+        self.assertIn("no intermediates/dada2/*.ASVtable.rds", res["err"])
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+
+        # stats glob present but ASV glob empty (and vice versa) fail closed
+        res = self.run_with_missing_inputs(
+            "dada2_merge", cfg_merge,
+            workspace_files={"intermediates/dada2/run1.ASVtable.rds": "a1\n"})
+        self.assertNotEqual(res["rc"], 0)
+        self.assertIn("no results/dada2/*.stats.tsv", res["err"])
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+
+        # multi-run success passes every matched file to Rscript
+        cfg_merge2 = self._cfg(merge_runs=True, run_id="run1")
+        res = self.run_rule(
+            "dada2_merge", cfg=cfg_merge2,
+            contents={
+                "results/dada2/run1.stats.tsv": "s1\n",
+                "intermediates/dada2/run1.ASVtable.rds": "a1\n",
+            },
+            workspace_files={
+                "results/dada2/run2.stats.tsv": "s2\n",
+                "intermediates/dada2/run2.ASVtable.rds": "a2\n",
+            })
+        self.assertEqual(res["rc"], 0, res["err"])
+        rline = [l for l in res["log"].splitlines() if "dada2_merge.R" in l][0]
+        for token in ("run1.stats.tsv", "run2.stats.tsv",
+                      "run1.ASVtable.rds", "run2.ASVtable.rds"):
+            self.assertIn(token, rline)
+        for rel in res["outputs"]:
+            self.assertGreater(os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+
+        # failure injection on rerun removes stale outputs
+        res = self.run_rule("dada2_merge", cfg=cfg_run1, contents=contents,
+                            fail_cmd="dada2_merge.R",
+                            workspace_files=self._seed(outputs))
+        self.assertNotEqual(res["rc"], 0)
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+
+    def test_itsx_and_itsxrust_strict_scratch_and_failure(self):
+        cfg_itsx = self._cfg(cut_its="full", its_extractor="itsx", its_partial="0")
+        outputs = self._outputs("itsx_cutasv", cfg_itsx)
+        res = self.run_rule("itsx_cutasv", cfg=cfg_itsx)
+        self.assertEqual(res["rc"], 0, res["err"])
+        for rel in outputs:
+            self.assertGreater(os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+        self.assertIn("ITSx summary", self.read_output(res, outputs[1]))
+        self.assertIn("--save_regions none", self.read_output(res, outputs[2]))
+        self.assertIn("ITSx -i", res["log"])
+        self._assert_work_empty(res["root"])
+
+        # empty ITS extraction: nonzero, stale outputs removed, scratch cleaned
+        res = self.run_rule("itsx_cutasv", cfg=cfg_itsx,
+                            workspace_files=self._seed(outputs),
+                            extra_env={"STUB_NO_OUTPUT": "1"})
+        self.assertNotEqual(res["rc"], 0)
+        self.assertIn("No ITS regions found by ITSx", res["err"])
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+        self._assert_work_empty(res["root"])
+
+        # tool failure on rerun
+        res = self.run_rule("itsx_cutasv", cfg=cfg_itsx, fail_cmd="ITSx",
+                            workspace_files=self._seed(outputs))
+        self.assertNotEqual(res["rc"], 0)
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+        self._assert_work_empty(res["root"])
+
+        cfg_r = self._cfg(cut_its="full", its_extractor="itsxrust",
+                          its_partial="0")
+        outputs = self._outputs("itsxrust_cutasv", cfg_r)
+        res = self.run_rule("itsxrust_cutasv", cfg=cfg_r)
+        self.assertEqual(res["rc"], 0, res["err"])
+        fasta = self.read_output(res, outputs[0])
+        self.assertIn(">seq1", fasta)
+        self.assertNotIn("|full:", fasta, "coordinate suffix not stripped")
+        summary = self.read_output(res, outputs[1])
+        self.assertIn("Number of sequences in input file: 5", summary)
+        self.assertIn("Sequences detected as ITS by ITSx: 4", summary)
+        self.assertIn("Number of sequences skipped: 1", summary)
+        self.assertTrue(os.path.isfile(os.path.join(res["root"], outputs[2])))
+        self._assert_work_empty(res["root"])
+
+        res = self.run_rule("itsxrust_cutasv", cfg=cfg_r,
+                            workspace_files=self._seed(outputs),
+                            extra_env={"STUB_NO_OUTPUT": "1"})
+        self.assertNotEqual(res["rc"], 0)
+        self.assertIn("itsxrust produced no full region fasta", res["err"])
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+        self._assert_work_empty(res["root"])
+
+        res = self.run_rule("itsxrust_cutasv", cfg=cfg_r, fail_cmd="itsxrust",
+                            workspace_files=self._seed(outputs))
+        self.assertNotEqual(res["rc"], 0)
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+        self._assert_work_empty(res["root"])
+
+    def test_workdir_wrappers_strict_scratch_rerun_and_failure(self):
+        cases = [
+            ("phyloseq", "phyloseq.R"),
+            ("phyloseq_pplace", "phyloseq.R"),
+            ("treesummarizedexperiment", "treesummarizedexperiment.R"),
+            ("tse_pplace", "treesummarizedexperiment.R"),
+            ("sbdiexport", "sbdiexport.R"),
+            ("sbdiexportreannotate", "sbdiexportreannotate.R"),
+        ]
+        for name, script in cases:
+            with self.subTest(rule=name, case="success"):
+                outputs = self._outputs(name)
+                res = self.run_rule(name)
+                self.assertEqual(res["rc"], 0, res["err"])
+                for rel in outputs:
+                    self.assertGreater(
+                        os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+                self.assertIn(script, res["log"])
+                self._assert_work_empty(res["root"])
+            with self.subTest(rule=name, case="failure-on-rerun"):
+                outputs = self._outputs(name)
+                res = self.run_rule(name, fail_cmd=script,
+                                    workspace_files=self._seed(outputs))
+                self.assertNotEqual(res["rc"], 0)
+                for rel in outputs:
+                    self.assertFalse(
+                        os.path.exists(os.path.join(res["root"], rel)), rel)
+                self._assert_work_empty(res["root"])
+            with self.subTest(rule=name, case="empty-tool-exit-zero"):
+                outputs = self._outputs(name)
+                res = self.run_rule(name, extra_env={"STUB_NO_OUTPUT": "1"},
+                                    workspace_files=self._seed(outputs))
+                self.assertNotEqual(res["rc"], 0)
+                self.assertIn("missing or empty output", res["err"])
+                for rel in outputs:
+                    self.assertFalse(
+                        os.path.exists(os.path.join(res["root"], rel)), rel)
+                self._assert_work_empty(res["root"])
+
+    def test_pplace_chain_strict_scratch_and_failure(self):
+        cfg_p = self._cfg(
+            pplace_tree="test/fixtures/pplace/ref.tree",
+            pplace_aln="test/fixtures/pplace/ref.aln.fa",
+            pplace_taxonomy="test/fixtures/pplace/ref.tax.tsv",
+            pplace_name="user_tree", pplace_model="")
+        pplace_contents = {
+            "pplace_epang_split": {
+                "intermediates/pplace/ASV.aln.fa.gz": gzip.compress(b">q\nACGT\n"),
+            },
+            "pplace_epang_place": {
+                "intermediates/pplace/split.query.fasta.gz": gzip.compress(b">q\nACGT\n"),
+                "intermediates/pplace/split.reference.fasta.gz": gzip.compress(b">r\nACGT\n"),
+            },
+        }
+        cases = [
+            ("pplace_clustalo_align", "clustalo"),
+            ("pplace_epang_split", "epa-ng"),
+            ("pplace_epang_place", "epa-ng"),
+            ("pplace_gappa_graft", "gappa"),
+            ("pplace_gappa_assign", "gappa"),
+            ("pplace_gappa_heattree", "gappa"),
+            ("pplace_format_tax", "format_pplacetax.R"),
+            ("pplace_reformat_tax", "reformat_tax_for_phyloseq.py"),
+        ]
+        for name, fail_cmd in cases:
+            with self.subTest(rule=name, case="success"):
+                outputs = self._outputs(name, cfg_p)
+                res = self.run_rule(name, cfg=cfg_p,
+                                    contents=pplace_contents.get(name))
+                self.assertEqual(res["rc"], 0, res["err"])
+                for rel in outputs:
+                    self.assertGreater(
+                        os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+                self._assert_work_empty(res["root"])
+            with self.subTest(rule=name, case="failure-on-rerun"):
+                outputs = self._outputs(name, cfg_p)
+                res = self.run_rule(name, cfg=cfg_p, fail_cmd=fail_cmd,
+                                    contents=pplace_contents.get(name),
+                                    workspace_files=self._seed(outputs))
+                self.assertNotEqual(res["rc"], 0)
+                for rel in outputs:
+                    self.assertFalse(
+                        os.path.exists(os.path.join(res["root"], rel)), rel)
+                self._assert_work_empty(res["root"])
+
+        # stale files in the old fixed work/<rule> scratch must never be
+        # published: a failing gappa leaves the declared output absent even
+        # when work/pplace_gappa_graft/grafted.newick exists.
+        outputs = self._outputs("pplace_gappa_graft", cfg_p)
+        stale = self._seed(outputs)
+        stale["work/pplace_gappa_graft/grafted.newick"] = "STALE-NEWICK\n"
+        res = self.run_rule("pplace_gappa_graft", cfg=cfg_p, fail_cmd="gappa",
+                            workspace_files=stale)
+        self.assertNotEqual(res["rc"], 0)
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+
+        # content-level assertions on the published chain outputs
+        res = self.run_rule("pplace_clustalo_align", cfg=cfg_p)
+        self.assertEqual(res["rc"], 0, res["err"])
+        with open(os.path.join(res["root"], res["outputs"][0]), "rb") as fh:
+            data = gzip.decompress(fh.read())
+        self.assertIn(b">q", data)
+
+        res = self.run_rule(
+            "pplace_epang_split", cfg=cfg_p,
+            contents=pplace_contents["pplace_epang_split"])
+        self.assertEqual(res["rc"], 0, res["err"])
+        for rel in res["outputs"]:
+            with open(os.path.join(res["root"], rel), "rb") as fh:
+                data = gzip.decompress(fh.read())
+            self.assertTrue(data.strip(), rel)
+
+        res = self.run_rule("pplace_gappa_graft", cfg=cfg_p)
+        self.assertEqual(res["rc"], 0, res["err"])
+        self.assertIn("(A,B);", self.read_output(res, res["outputs"][0]))
+
+        res = self.run_rule("pplace_gappa_heattree", cfg=cfg_p)
+        self.assertEqual(res["rc"], 0, res["err"])
+        self.assertIn("At node1", self.read_output(res, res["outputs"][1]))
+
+        res = self.run_rule("pplace_gappa_assign", cfg=cfg_p)
+        self.assertEqual(res["rc"], 0, res["err"])
+        self.assertEqual(len(res["outputs"]), 5)
+        for rel in res["outputs"]:
+            self.assertIn("GAPPA", self.read_output(res, rel))
+
+    def test_kraken2_db_prep_strict_branches_and_failure(self):
+        import io
+        import tarfile
+        with tempfile.TemporaryDirectory(prefix="oxo-k2-db-") as tmp:
+            src_dir = os.path.join(tmp, "db_src")
+            os.makedirs(src_dir)
+            with open(os.path.join(src_dir, "abc.k2d"), "w") as fh:
+                fh.write("DB\n")
+            cfg = self._cfg(kraken2_ref_tax_custom=src_dir)
+            res = self.run_rule("kraken2_db_prep", cfg=cfg)
+            self.assertEqual(res["rc"], 0, res["err"])
+            db = self.read_output(res, res["outputs"][0]).strip()
+            self.assertTrue(os.path.isabs(db))
+            self.assertTrue(os.path.isfile(os.path.join(db, "abc.k2d")), db)
+            self.assertEqual(os.path.realpath(os.path.dirname(db)),
+                             os.path.realpath(os.path.join(
+                                 res["root"], "work", "kraken2_db_prep")))
+
+            # tar.gz branch extracts *.k2d into the persistent work DB dir
+            tar_path = os.path.join(tmp, "db.tar.gz")
+            payload = b"DB\n"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                info = tarfile.TarInfo("ref.k2d")
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            cfg_tar = self._cfg(kraken2_ref_tax_custom=tar_path)
+            res = self.run_rule("kraken2_db_prep", cfg=cfg_tar)
+            self.assertEqual(res["rc"], 0, res["err"])
+            db = self.read_output(res, res["outputs"][0]).strip()
+            self.assertTrue(os.path.isfile(os.path.join(db, "ref.k2d")), db)
+
+            # invalid input: fails closed, removes stale db.ready and work dir
+            bad = os.path.join(tmp, "db.fasta")
+            with open(bad, "w") as fh:
+                fh.write("not a db\n")
+            outputs = self._outputs("kraken2_db_prep")
+            res = self.run_rule(
+                "kraken2_db_prep", cfg=self._cfg(kraken2_ref_tax_custom=bad),
+                workspace_files=self._seed(outputs))
+            self.assertNotEqual(res["rc"], 0)
+            self.assertIn("neither a directory", res["err"])
+            for rel in outputs:
+                self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+            self.assertFalse(os.path.isdir(os.path.join(
+                res["root"], "work", "kraken2_db_prep")))
+
+    def test_classifier_chains_strict_scratch_and_failure(self):
+        cfg_k = self._cfg(kraken2_ref_tax_custom="test/fixtures/kraken2/db")
+        cfg_s = self._cfg(sintax_ref_tax_custom="test/fixtures/sintax/ref.fa")
+        cfg_v = self._cfg(
+            vsearch_lca_ref_tax_custom="test/fixtures/vsearch_lca/ref.fa")
+        with tempfile.TemporaryDirectory(prefix="oxo-k2-run-") as tmp:
+            db_dir = os.path.join(tmp, "k2db")
+            os.makedirs(db_dir)
+            with open(os.path.join(db_dir, "ref.k2d"), "w") as fh:
+                fh.write("DB\n")
+            k2_wf = {"intermediates/kraken2/db.ready": db_dir + "\n"}
+
+            cases = [
+                ("kraken2_classify", cfg_k, k2_wf, "kraken2"),
+                ("kraken2_format_taxresults", cfg_k, {}, "format_taxresults_kraken2.R"),
+                ("sintax_format_db", cfg_s, {}, None),
+                ("sintax_classify", cfg_s, {}, "vsearch"),
+                ("sintax_format_tax", cfg_s, {}, "convert_sintax_output.py"),
+                ("vsearch_lca_format_db", cfg_v, {}, None),
+                ("vsearch_lca_classify", cfg_v, {}, "vsearch"),
+                ("vsearch_lca_format_tax", cfg_v, {}, "convert_vsearch_lca_output.py"),
+            ]
+            for name, cfg, wf, fail_cmd in cases:
+                with self.subTest(rule=name, case="success"):
+                    outputs = self._outputs(name, cfg)
+                    res = self.run_rule(name, cfg=cfg, workspace_files=wf)
+                    self.assertEqual(res["rc"], 0, res["err"])
+                    for rel in outputs:
+                        self.assertGreater(
+                            os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+                    self._assert_work_empty(res["root"])
+                if name == "kraken2_format_taxresults":
+                    rline = [l for l in res["log"].splitlines()
+                             if "format_taxresults_kraken2.R" in l][0]
+                    self.assertIn("ASV_tax report.txt classifiedreads.txt", rline)
+                if fail_cmd is not None:
+                    with self.subTest(rule=name, case="failure-on-rerun"):
+                        outputs = self._outputs(name, cfg)
+                        stale = dict(wf)
+                        stale.update(self._seed(outputs))
+                        res = self.run_rule(name, cfg=cfg, fail_cmd=fail_cmd,
+                                            workspace_files=stale)
+                        self.assertNotEqual(res["rc"], 0)
+                        for rel in outputs:
+                            self.assertFalse(
+                                os.path.exists(os.path.join(res["root"], rel)), rel)
+                        self._assert_work_empty(res["root"])
+                else:
+                    with self.subTest(rule=name, case="missing-input-rerun"):
+                        missing_key = ("sintax_ref_tax_custom"
+                                       if name.startswith("sintax")
+                                       else "vsearch_lca_ref_tax_custom")
+                        cfg_missing = dict(cfg)
+                        cfg_missing[missing_key] = "missing/ref.fa"
+                        res = self.run_with_missing_inputs(name, cfg_missing)
+                        self.assertNotEqual(res["rc"], 0)
+                        for rel in res["outputs"]:
+                            self.assertFalse(
+                                os.path.exists(os.path.join(res["root"], rel)), rel)
+                        self._assert_work_empty(res["root"])
+
+            # kraken2_classify fails closed when the staged DB directory is gone
+            outputs = self._outputs("kraken2_classify", cfg_k)
+            stale = dict(k2_wf)
+            stale.update(self._seed(outputs))
+            res = self.run_rule(
+                "kraken2_classify", cfg=cfg_k, workspace_files={
+                    "intermediates/kraken2/db.ready": os.path.join(tmp, "missing-db") + "\n",
+                    **self._seed(outputs)})
+            self.assertNotEqual(res["rc"], 0)
+            self.assertIn("kraken2 database directory missing", res["err"])
+            for rel in outputs:
+                self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+
+    def test_picrust_and_direct_wrappers_strict_failure_cleanup(self):
+        cfg_p = self._cfg(picrust=True)
+        outputs = self._outputs("picrust", cfg_p)
+        res = self.run_rule("picrust", cfg=cfg_p)
+        self.assertEqual(res["rc"], 0, res["err"])
+        for rel in outputs:
+            self.assertGreater(os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+        self.assertEqual(res["log"].count("add_descriptions.py"), 3)
+        self._assert_work_empty(res["root"])
+
+        res = self.run_rule("picrust", cfg=cfg_p,
+                            fail_cmd="add_descriptions.py",
+                            workspace_files=self._seed(outputs))
+        self.assertNotEqual(res["rc"], 0)
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+        self._assert_work_empty(res["root"])
+
+        # fastqc: success + rerun failure removes stale declared outputs
+        outputs = self._outputs("fastqc", sample="S1")
+        res = self.run_rule("fastqc", instance={"sample": "S1"})
+        self.assertEqual(res["rc"], 0, res["err"])
+        for rel in outputs:
+            self.assertGreater(os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+        res = self.run_rule("fastqc", instance={"sample": "S1"},
+                            fail_cmd="fastqc",
+                            workspace_files=self._seed(outputs))
+        self.assertNotEqual(res["rc"], 0)
+        for rel in outputs:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
+
+        # cutadapt_summary and merge: success + failure cleanup
+        outputs = self._outputs("cutadapt_summary")
+        res = self.run_rule("cutadapt_summary")
+        self.assertEqual(res["rc"], 0, res["err"])
+        self.assertIn("sample\tpairs", self.read_output(res, outputs[0]))
+        res = self.run_rule("cutadapt_summary", fail_cmd="cutadapt_summary.py",
+                            workspace_files=self._seed(outputs))
+        self.assertNotEqual(res["rc"], 0)
+        self.assertFalse(os.path.exists(os.path.join(res["root"], outputs[0])))
+
+        outputs = self._outputs("cutadapt_summary_merge")
+        res = self.run_rule("cutadapt_summary_merge")
+        self.assertEqual(res["rc"], 0, res["err"])
+        self.assertTrue(self.read_output(res, outputs[0]))
+        res = self.run_with_missing_inputs("cutadapt_summary_merge")
+        self.assertNotEqual(res["rc"], 0)
+        self.assertFalse(os.path.exists(os.path.join(res["root"], outputs[0])))
+
+        # single-line Rscript wrappers: strict failure removes stale outputs
+        r_wrappers = [
+            ("dada2_quality_fw", "dada2_quality.R"),
+            ("dada2_quality_rv", "dada2_quality.R"),
+            ("dada2_quality_fw_preprocessed", "dada2_quality.R"),
+            ("dada2_quality_rv_preprocessed", "dada2_quality.R"),
+            ("dada2_err", "dada2_learn_errors.R"),
+            ("dada2_rmchimera", "dada2_remove_chimera.R"),
+            ("dada2_stats", "dada2_track_stats.R"),
+            ("merge_stats", "merge_stats.R"),
+        ]
+        for name, script in r_wrappers:
+            with self.subTest(rule=name):
+                outputs = self._outputs(name)
+                res = self.run_rule(name, fail_cmd=script,
+                                    workspace_files=self._seed(outputs))
+                self.assertNotEqual(res["rc"], 0)
+                for rel in outputs:
+                    self.assertFalse(
+                        os.path.exists(os.path.join(res["root"], rel)), rel)
+
+
 
 if __name__ == "__main__":
     unittest.main()
