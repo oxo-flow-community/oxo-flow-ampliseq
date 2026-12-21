@@ -40,9 +40,10 @@ class RuleShellTests(unittest.TestCase):
         return cfg
 
     def run_rule(self, name, cfg=None, instance=None, contents=None, fail_cmd=None,
-                 extra_env=None, workspace_files=None, workspace_symlinks=None):
+                 extra_env=None, workspace_files=None, workspace_symlinks=None,
+                 rule_override=None):
         cfg = cfg or self.cfg
-        rule = self.rules[name]
+        rule = rule_override if rule_override is not None else self.rules[name]
         sample = instance.get("sample") if instance else None
         region = instance.get("region") if instance else None
         shell, inputs, outputs = harness.render_rule(rule, cfg, sample=sample, region=region)
@@ -582,16 +583,41 @@ class RuleShellTests(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
 
     def test_itsx_and_itsxrust_strict_scratch_and_failure(self):
+        # ITSx cut_its x its_partial branches (full / its1 / its2, with and
+        # without --partial): correct region file is selected and published.
+        for cut_its, partial, region, save in [
+            ("full", "0", "full", "none"),
+            ("its1", "0", "ITS1", "ITS1"),
+            ("its2", "0", "ITS2", "ITS2"),
+            ("full", "50", "full", "none"),
+            ("its1", "50", "ITS1", "ITS1"),
+            ("its2", "50", "ITS2", "ITS2"),
+        ]:
+            with self.subTest(rule="itsx_cutasv", cut_its=cut_its,
+                              its_partial=partial):
+                cfg_b = self._cfg(cut_its=cut_its, its_extractor="itsx",
+                                  its_partial=partial)
+                outputs_b = self._outputs("itsx_cutasv", cfg_b)
+                res_b = self.run_rule("itsx_cutasv", cfg=cfg_b)
+                self.assertEqual(res_b["rc"], 0, res_b["err"])
+                for rel in outputs_b:
+                    self.assertGreater(
+                        os.path.getsize(os.path.join(res_b["root"], rel)),
+                        0, rel)
+                self.assertIn("ITSx summary",
+                              self.read_output(res_b, outputs_b[1]))
+                args_out = self.read_output(res_b, outputs_b[2])
+                self.assertIn("--save_regions %s" % save, args_out)
+                if partial != "0":
+                    self.assertIn("--partial %s" % partial, args_out)
+                self.assertIn(
+                    "STUB-ITSX region=%s partial=%s" % (region, partial),
+                    self.read_output(res_b, outputs_b[0]))
+                self.assertIn("ITSx -i", res_b["log"])
+                self._assert_work_empty(res_b["root"])
+
         cfg_itsx = self._cfg(cut_its="full", its_extractor="itsx", its_partial="0")
         outputs = self._outputs("itsx_cutasv", cfg_itsx)
-        res = self.run_rule("itsx_cutasv", cfg=cfg_itsx)
-        self.assertEqual(res["rc"], 0, res["err"])
-        for rel in outputs:
-            self.assertGreater(os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
-        self.assertIn("ITSx summary", self.read_output(res, outputs[1]))
-        self.assertIn("--save_regions none", self.read_output(res, outputs[2]))
-        self.assertIn("ITSx -i", res["log"])
-        self._assert_work_empty(res["root"])
 
         # empty ITS extraction: nonzero, stale outputs removed, scratch cleaned
         res = self.run_rule("itsx_cutasv", cfg=cfg_itsx,
@@ -611,19 +637,58 @@ class RuleShellTests(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
         self._assert_work_empty(res["root"])
 
+        # ITSxRust cut_its full/its1/its2 selection (plus a partial config
+        # that the shell deliberately ignores in favour of the canonical
+        # region file).
+        for cut_its, region, expected_seq, partial in [
+            ("full", "full", "FULLSEQ", "0"),
+            ("its1", "its1", "ITS1SEQ", "0"),
+            ("its2", "its2", "ITS2SEQ", "0"),
+            ("its1", "its1", "ITS1SEQ", "50"),
+        ]:
+            with self.subTest(rule="itsxrust_cutasv", cut_its=cut_its,
+                              its_partial=partial):
+                cfg_rb = self._cfg(cut_its=cut_its,
+                                   its_extractor="itsxrust",
+                                   its_partial=partial)
+                outputs_rb = self._outputs("itsxrust_cutasv", cfg_rb)
+                res_rb = self.run_rule("itsxrust_cutasv", cfg=cfg_rb)
+                self.assertEqual(res_rb["rc"], 0, res_rb["err"])
+                fasta = self.read_output(res_rb, outputs_rb[0])
+                self.assertIn(">seq1\n", fasta)
+                self.assertIn(expected_seq, fasta)
+                self.assertNotIn("|%s:" % region, fasta,
+                                 "coordinate suffix not stripped")
+                summary = self.read_output(res_rb, outputs_rb[1])
+                self.assertIn("Number of sequences in input file: 5", summary)
+                self.assertIn("Sequences detected as ITS by ITSx: 4", summary)
+                self.assertIn("Number of sequences skipped: 1", summary)
+                self.assertTrue(os.path.isfile(
+                    os.path.join(res_rb["root"], outputs_rb[2])))
+                self._assert_work_empty(res_rb["root"])
+
         cfg_r = self._cfg(cut_its="full", its_extractor="itsxrust",
                           its_partial="0")
         outputs = self._outputs("itsxrust_cutasv", cfg_r)
-        res = self.run_rule("itsxrust_cutasv", cfg=cfg_r)
+
+        # QC JSON absent branch: summary records the fallback message
+        res = self.run_rule("itsxrust_cutasv", cfg=cfg_r,
+                            extra_env={"STUB_ITSXRUST_NO_QC": "1"})
         self.assertEqual(res["rc"], 0, res["err"])
-        fasta = self.read_output(res, outputs[0])
-        self.assertIn(">seq1", fasta)
-        self.assertNotIn("|full:", fasta, "coordinate suffix not stripped")
-        summary = self.read_output(res, outputs[1])
-        self.assertIn("Number of sequences in input file: 5", summary)
-        self.assertIn("Sequences detected as ITS by ITSx: 4", summary)
-        self.assertIn("Number of sequences skipped: 1", summary)
-        self.assertTrue(os.path.isfile(os.path.join(res["root"], outputs[2])))
+        self.assertIn("QC JSON not available",
+                      self.read_output(res, outputs[1]))
+        self._assert_work_empty(res["root"])
+
+        # unsupported cut_its fails closed and removes stale outputs
+        cfg_bad = self._cfg(cut_its="bogus", its_extractor="itsxrust",
+                            its_partial="0")
+        outputs_bad = self._outputs("itsxrust_cutasv", cfg_bad)
+        res = self.run_rule("itsxrust_cutasv", cfg=cfg_bad,
+                            workspace_files=self._seed(outputs_bad))
+        self.assertNotEqual(res["rc"], 0)
+        self.assertIn("unsupported cut_its", res["err"])
+        for rel in outputs_bad:
+            self.assertFalse(os.path.exists(os.path.join(res["root"], rel)), rel)
         self._assert_work_empty(res["root"])
 
         res = self.run_rule("itsxrust_cutasv", cfg=cfg_r,
@@ -769,6 +834,27 @@ class RuleShellTests(unittest.TestCase):
         for rel in res["outputs"]:
             self.assertIn("GAPPA", self.read_output(res, rel))
 
+        # pplace_model: empty config omits --model; non-empty passes it.
+        res = self.run_rule(
+            "pplace_epang_place", cfg=cfg_p,
+            contents=pplace_contents["pplace_epang_place"])
+        self.assertEqual(res["rc"], 0, res["err"])
+        eline = [l for l in res["log"].splitlines()
+                 if l.startswith("epa-ng ")][0]
+        self.assertNotIn("--model", eline)
+        cfg_model = self._cfg(
+            pplace_tree="test/fixtures/pplace/ref.tree",
+            pplace_aln="test/fixtures/pplace/ref.aln.fa",
+            pplace_taxonomy="test/fixtures/pplace/ref.tax.tsv",
+            pplace_name="user_tree", pplace_model="LG+G")
+        res = self.run_rule(
+            "pplace_epang_place", cfg=cfg_model,
+            contents=pplace_contents["pplace_epang_place"])
+        self.assertEqual(res["rc"], 0, res["err"])
+        eline = [l for l in res["log"].splitlines()
+                 if l.startswith("epa-ng ")][0]
+        self.assertIn("--model LG+G", eline)
+
     def test_kraken2_db_prep_strict_branches_and_failure(self):
         import io
         import tarfile
@@ -799,6 +885,32 @@ class RuleShellTests(unittest.TestCase):
             self.assertEqual(res["rc"], 0, res["err"])
             db = self.read_output(res, res["outputs"][0]).strip()
             self.assertTrue(os.path.isfile(os.path.join(db, "ref.k2d")), db)
+
+            # .tgz extension branch extracts *.k2d into work/db too
+            tgz_path = os.path.join(tmp, "db.tgz")
+            with tarfile.open(tgz_path, "w:gz") as tf:
+                info = tarfile.TarInfo("tgz.k2d")
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            cfg_tgz = self._cfg(kraken2_ref_tax_custom=tgz_path)
+            res = self.run_rule("kraken2_db_prep", cfg=cfg_tgz)
+            self.assertEqual(res["rc"], 0, res["err"])
+            db = self.read_output(res, res["outputs"][0]).strip()
+            self.assertTrue(os.path.isfile(os.path.join(db, "tgz.k2d")), db)
+            self.assertEqual(os.path.basename(db), "db")
+
+            # tilde DB directory path resolves via $HOME
+            with tempfile.TemporaryDirectory(prefix="oxo-k2-home-") as home:
+                home_db = os.path.join(home, "refs", "k2db")
+                os.makedirs(home_db)
+                with open(os.path.join(home_db, "home.k2d"), "w") as fh:
+                    fh.write("DB\n")
+                cfg_home = self._cfg(kraken2_ref_tax_custom="~/refs/k2db")
+                res = self.run_rule("kraken2_db_prep", cfg=cfg_home,
+                                    extra_env={"HOME": home})
+                self.assertEqual(res["rc"], 0, res["err"])
+                db = self.read_output(res, res["outputs"][0]).strip()
+                self.assertTrue(os.path.isfile(os.path.join(db, "home.k2d")), db)
 
             # invalid input: fails closed, removes stale db.ready and work dir
             bad = os.path.join(tmp, "db.fasta")
@@ -876,6 +988,29 @@ class RuleShellTests(unittest.TestCase):
                                 os.path.exists(os.path.join(res["root"], rel)), rel)
                         self._assert_work_empty(res["root"])
 
+            # gzip-magic passthrough branch: an already-gzipped reference is
+            # copied as-is (no double compression) and metadata records it.
+            gz_payload = gzip.compress(b">ASV1;tax=k:Fungi\nGZ-MARK\n")
+            for rule, key in (("sintax_format_db", "sintax_ref_tax_custom"),
+                              ("vsearch_lca_format_db",
+                               "vsearch_lca_ref_tax_custom")):
+                with self.subTest(rule=rule, case="gzip-magic-passthrough"):
+                    gz_rel = "fixtures/%s_ref.fa.gz" % rule
+                    cfg_gz = self._cfg(**{key: gz_rel})
+                    res = self.run_rule(
+                        rule, cfg=cfg_gz,
+                        workspace_files={gz_rel: gz_payload})
+                    self.assertEqual(res["rc"], 0, res["err"])
+                    with open(os.path.join(res["root"], res["outputs"][0]),
+                              "rb") as fh:
+                        saved = fh.read()
+                    self.assertEqual(saved, gz_payload)
+                    self.assertEqual(gzip.decompress(saved),
+                                     b">ASV1;tax=k:Fungi\nGZ-MARK\n")
+                    self.assertIn(gz_rel,
+                                  self.read_output(res, res["outputs"][1]))
+                    self._assert_work_empty(res["root"])
+
             # kraken2_classify fails closed when the staged DB directory is gone
             outputs = self._outputs("kraken2_classify", cfg_k)
             stale = dict(k2_wf)
@@ -938,7 +1073,8 @@ class RuleShellTests(unittest.TestCase):
         self.assertNotEqual(res["rc"], 0)
         self.assertFalse(os.path.exists(os.path.join(res["root"], outputs[0])))
 
-        # single-line Rscript wrappers: strict failure removes stale outputs
+        # single-line Rscript wrappers: success, empty-output fail-closed on
+        # rerun (STUB_NO_OUTPUT=1), and tool-failure stale-output cleanup.
         r_wrappers = [
             ("dada2_quality_fw", "dada2_quality.R"),
             ("dada2_quality_rv", "dada2_quality.R"),
@@ -950,7 +1086,24 @@ class RuleShellTests(unittest.TestCase):
             ("merge_stats", "merge_stats.R"),
         ]
         for name, script in r_wrappers:
-            with self.subTest(rule=name):
+            with self.subTest(rule=name, case="success"):
+                outputs = self._outputs(name)
+                res = self.run_rule(name)
+                self.assertEqual(res["rc"], 0, res["err"])
+                self.assertIn(script, res["log"])
+                for rel in outputs:
+                    self.assertGreater(
+                        os.path.getsize(os.path.join(res["root"], rel)), 0, rel)
+            with self.subTest(rule=name, case="empty-tool-exit-zero"):
+                outputs = self._outputs(name)
+                res = self.run_rule(name, extra_env={"STUB_NO_OUTPUT": "1"},
+                                    workspace_files=self._seed(outputs))
+                self.assertNotEqual(res["rc"], 0)
+                self.assertIn("did not produce non-empty", res["err"])
+                for rel in outputs:
+                    self.assertFalse(
+                        os.path.exists(os.path.join(res["root"], rel)), rel)
+            with self.subTest(rule=name, case="failure-on-rerun"):
                 outputs = self._outputs(name)
                 res = self.run_rule(name, fail_cmd=script,
                                     workspace_files=self._seed(outputs))
@@ -959,6 +1112,216 @@ class RuleShellTests(unittest.TestCase):
                     self.assertFalse(
                         os.path.exists(os.path.join(res["root"], rel)), rel)
 
+    # ---- 2026-12-21 review D1: path-form resolution ---------------------
+    def _write_fixture(self, path, data):
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if isinstance(data, bytes):
+            with open(path, "wb") as fh:
+                fh.write(data)
+        else:
+            with open(path, "w") as fh:
+                fh.write(data)
+
+    def _path_fixture(self, form, label, data):
+        """Create a config-input fixture for relative/absolute/tilde forms.
+
+        Returns (config_value, contents, extra_env).
+        """
+        if form == "relative":
+            rel = "fixtures/path_forms/%s.dat" % label
+            return rel, {rel: data}, {}
+        tmp = tempfile.mkdtemp(prefix="oxo-path-%s-%s-" % (form, label))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        if form == "absolute":
+            path = os.path.join(tmp, "%s.dat" % label)
+            self._write_fixture(path, data)
+            return path, {}, {}
+        if form == "tilde":
+            path = os.path.join(tmp, "refs", "%s.dat" % label)
+            self._write_fixture(path, data)
+            return "~/refs/%s.dat" % label, {}, {"HOME": tmp}
+        raise ValueError(form)
+
+    def test_path_inputs_relative_absolute_and_tilde(self):
+        pplace_gz = {
+            "intermediates/pplace/ASV.aln.fa.gz": gzip.compress(b">q\nACGT\n"),
+            "intermediates/pplace/split.query.fasta.gz":
+                gzip.compress(b">q\nACGT\n"),
+            "intermediates/pplace/split.reference.fasta.gz":
+                gzip.compress(b">r\nACGT\n"),
+        }
+        pplace_rules = [
+            ("pplace_clustalo_align", "pplace_aln", {}),
+            ("pplace_epang_split", "pplace_tree",
+             {"intermediates/pplace/ASV.aln.fa.gz":
+              pplace_gz["intermediates/pplace/ASV.aln.fa.gz"]}),
+            ("pplace_epang_place", "pplace_tree", pplace_gz),
+            ("pplace_gappa_assign", "pplace_taxonomy", {}),
+        ]
+        for form in ("relative", "absolute", "tilde"):
+            for name, key, contents in pplace_rules:
+                with self.subTest(rule=name, form=form):
+                    val, pcontents, extra = self._path_fixture(
+                        form, name, ">ref\nREF-%s-%s\n" % (name, form))
+                    cfg = self._cfg(**{key: val})
+                    all_contents = dict(contents)
+                    all_contents.update(pcontents)
+                    res = self.run_rule(name, cfg=cfg, contents=all_contents,
+                                        extra_env=extra)
+                    self.assertEqual(res["rc"], 0, res["err"])
+                    self.assertNotIn('"$ROOT//', res["shell"])
+                    self.assertNotIn('"$ROOT/~/', res["shell"])
+                    self.assertIn("resolve_input_path", res["shell"])
+                    for rel in res["outputs"]:
+                        self.assertGreater(
+                            os.path.getsize(os.path.join(res["root"], rel)),
+                            0, rel)
+                    self._assert_work_empty(res["root"])
+
+        meta_rules = [
+            ("sbdiexport", "sbdiexport.R"),
+            ("phyloseq", "phyloseq.R"),
+            ("phyloseq_pplace", "phyloseq.R"),
+            ("treesummarizedexperiment", "treesummarizedexperiment.R"),
+            ("tse_pplace", "treesummarizedexperiment.R"),
+            ("phyloseq_kraken2", "phyloseq.R"),
+            ("phyloseq_sintax", "phyloseq.R"),
+            ("phyloseq_vsearch_lca", "phyloseq.R"),
+            ("tse_kraken2", "treesummarizedexperiment.R"),
+            ("tse_sintax", "treesummarizedexperiment.R"),
+            ("tse_vsearch_lca", "treesummarizedexperiment.R"),
+        ]
+        for form in ("relative", "absolute", "tilde"):
+            for name, script in meta_rules:
+                with self.subTest(rule=name, form=form):
+                    marker = "META-%s-%s" % (name, form)
+                    val, pcontents, extra = self._path_fixture(
+                        form, name, marker + "\n")
+                    cfg = self._cfg(metadata_file=val)
+                    res = self.run_rule(name, cfg=cfg, contents=pcontents,
+                                        extra_env=extra)
+                    self.assertEqual(res["rc"], 0, res["err"])
+                    self.assertIn("metadata=" + marker, res["log"])
+                    for rel in res["outputs"]:
+                        self.assertGreater(
+                            os.path.getsize(os.path.join(res["root"], rel)),
+                            0, rel)
+
+        for rule, key in (("sintax_format_db", "sintax_ref_tax_custom"),
+                          ("vsearch_lca_format_db",
+                           "vsearch_lca_ref_tax_custom")):
+            for form in ("relative", "absolute", "tilde"):
+                with self.subTest(rule=rule, form=form):
+                    payload = (">ASV1;tax=k:Fungi\nACGT-%s-%s\n"
+                               % (rule, form)).encode()
+                    val, pcontents, extra = self._path_fixture(
+                        form, rule, payload)
+                    cfg = self._cfg(**{key: val})
+                    res = self.run_rule(rule, cfg=cfg, contents=pcontents,
+                                        extra_env=extra)
+                    self.assertEqual(res["rc"], 0, res["err"])
+                    out = os.path.join(res["root"], res["outputs"][0])
+                    with open(out, "rb") as fh:
+                        saved = fh.read()
+                    self.assertEqual(gzip.decompress(saved), payload)
+                    self.assertIn(val, self.read_output(res, res["outputs"][1]))
+                    self._assert_work_empty(res["root"])
+
+    def test_rename_raw_data_files_tilde_and_absolute_raw_dir(self):
+        for form in ("absolute", "tilde"):
+            with self.subTest(form=form):
+                tmp = tempfile.mkdtemp(prefix="oxo-raw-%s-" % form)
+                self.addCleanup(shutil.rmtree, tmp, True)
+                if form == "absolute":
+                    raw_dir = os.path.join(tmp, "raw")
+                    extra = {}
+                else:
+                    raw_dir = "~/reads"
+                    extra = {"HOME": tmp}
+                    tmp_raw = os.path.join(tmp, "reads")
+                base = raw_dir if form == "absolute" else tmp_raw
+                self._write_fixture(os.path.join(base, "S1_R1.fastq.gz"), "R1\n")
+                self._write_fixture(os.path.join(base, "S1_R2.fastq.gz"), "R2\n")
+                cfg = self._cfg(raw_dir=raw_dir)
+                res = self.run_rule("rename_raw_data_files", cfg=cfg,
+                                    instance={"sample": "S1"}, extra_env=extra)
+                self.assertEqual(res["rc"], 0, res["err"])
+                for rel in res["outputs"]:
+                    self.assertTrue(os.path.islink(
+                        os.path.join(res["root"], rel)), rel)
+                self.assertEqual(
+                    self.read_output(res, res["outputs"][0]), "R1\n")
+
+    def test_resolve_input_path_helper_forms(self):
+        helper = os.path.join(harness.REPO, "scripts", "resolve_input_path.sh")
+        tmp = tempfile.mkdtemp(prefix="oxo-resolve-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        script = (
+            'set -euo pipefail\n'
+            'ROOT="/wf/root"\n'
+            'HOME="%s"\n'
+            '. "%s"\n'
+            'resolve_input_path "rel/x"\n'
+            'resolve_input_path "/abs/x"\n'
+            'resolve_input_path "~/home/x"\n'
+            'resolve_input_path "~"\n'
+            'resolve_input_path ""\n'
+        ) % (tmp, helper)
+        rc, out, err = harness.run_shell(script, tmp)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.splitlines(),
+                         [os.path.join("/wf/root", "rel/x"),
+                          "/abs/x", os.path.join(tmp, "home/x"), tmp, ""])
+        # ~user form fails closed with a clear error
+        bad = (
+            'set -euo pipefail\nROOT="/wf/root"\n. "%s"\n'
+            'resolve_input_path "~other/x"\n'
+        ) % helper
+        rc, out, err = harness.run_shell(bad, tmp)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("unsupported tilde path", err)
+
+    def test_mutation_old_root_prefix_and_missing_resolver_fail(self):
+        rule = self.rules["pplace_clustalo_align"]
+        for form in ("absolute", "tilde"):
+            with self.subTest(form=form):
+                val, pcontents, extra = self._path_fixture(
+                    form, "mutation", ">ref\nMUT\n")
+                cfg = self._cfg(pplace_aln=val)
+                res = self.run_rule("pplace_clustalo_align", cfg=cfg,
+                                    contents=pcontents, extra_env=extra)
+                self.assertEqual(res["rc"], 0, res["err"])
+
+                # Mutation 1: restore the old "$ROOT/{input[i]}" prefix bug.
+                mutated = copy.deepcopy(rule)
+                mutated["shell"] = mutated["shell"].replace(
+                    '"$(resolve_input_path "{input[1]}")"',
+                    '"$ROOT/{input[1]}"')
+                self.assertNotEqual(mutated["shell"], rule["shell"])
+                self.assertIn('"$ROOT/{input[1]}"', mutated["shell"])
+                bad = self.run_rule("pplace_clustalo_align", cfg=cfg,
+                                    contents=pcontents, extra_env=extra,
+                                    rule_override=mutated)
+                self.assertNotEqual(bad["rc"], 0)
+                self.assertFalse(os.path.exists(
+                    os.path.join(bad["root"], bad["outputs"][0])))
+                self.assertTrue(
+                    "No such file" in bad["err"] or "cannot stat" in bad["err"]
+                    or "cannot open" in bad["err"], bad["err"])
+
+                # Mutation 2: drop the helper source line (regression of the
+                # fix) -> resolution command is missing and the rule fails.
+                no_source = copy.deepcopy(rule)
+                no_source["shell"] = no_source["shell"].replace(
+                    '. "$ROOT/scripts/resolve_input_path.sh"\n', "")
+                self.assertNotEqual(no_source["shell"], rule["shell"])
+                bad2 = self.run_rule("pplace_clustalo_align", cfg=cfg,
+                                     contents=pcontents, extra_env=extra,
+                                     rule_override=no_source)
+                self.assertNotEqual(bad2["rc"], 0)
+                self.assertIn("resolve_input_path", bad2["err"])
 
 
 if __name__ == "__main__":

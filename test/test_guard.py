@@ -178,6 +178,12 @@ class StrictShellGuardTests(unittest.TestCase):
                      if line.strip() and not line.strip().startswith("#")]
             if not lines or lines[0] != "set -euo pipefail":
                 bad.append("strict:" + name)
+            if re.search(r'\$ROOT/\{input\[', shell) or re.search(
+                    r'\$ROOT/\{config\.', shell):
+                bad.append("root-prefixed-input:" + name)
+            if "resolve_input_path" in shell and \
+                    '. "$ROOT/scripts/resolve_input_path.sh"' not in shell:
+                bad.append("missing-resolver-source:" + name)
             if "work/" in shell and "mktemp" not in shell:
                 cleared = bool(re.search(
                     r"rm -rf[^\n]*(?:work/|\$WRK|\$WORK|\$ROOT/work/)", shell))
@@ -207,24 +213,56 @@ class StrictShellGuardTests(unittest.TestCase):
                             for item in self.offenders(rules)))
 
     def test_mutation_uncleared_work_scratch_is_detected(self):
-        rule = {
-            "demo": {
-                "name": "demo",
-                "shell": "set -euo pipefail\nmkdir -p work/demo\n"
-                         "cp in work/demo/x\ncp work/demo/x out\n",
-            }
-        }
-        self.assertIn("scratch:demo", self.offenders(rule))
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = 'SCRATCH=$(mktemp -d "$ROOT/work/.pplace_clustalo_align.XXXXXX")'
+        self.assertIn(needle, text)
+        mutated = text.replace(
+            needle, 'SCRATCH="$ROOT/work/pplace_clustalo_align"', 1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertIn("scratch:pplace_clustalo_align", self.offenders(rules))
 
     def test_mutation_command_substitution_pipeline_is_detected(self):
-        rule = {
-            "demo": {
-                "name": "demo",
-                "shell": "set -euo pipefail\n"
-                         "cmd \"$(ls results/*.tsv | tr '\\n' ' ')\"\n",
-            }
-        }
-        self.assertIn("ls-pipe:demo", self.offenders(rule))
+        # Restore the baseline A1 `ls | tr` glob construction in the real
+        # dada2_merge shell and confirm the guard flags that rule.
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = 'if [ "{config.merge_runs}" = "true" ]; then'
+        self.assertIn(needle, text)
+        mutated = text.replace(
+            needle,
+            'x="$(ls results/dada2/*.stats.tsv | tr \'\\n\' \' \')"\n' + needle,
+            1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertIn("ls-pipe:dada2_merge", self.offenders(rules))
+
+    def test_mutation_root_prefixed_input_is_detected(self):
+        # Restore the review D1 old `"$ROOT/{input[N]}"` copy in a real
+        # hardened rule; the guard must flag that rule.
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = '"$(resolve_input_path "{input[1]}")" "$SCRATCH/refseq.fasta"'
+        self.assertIn(needle, text)
+        mutated = text.replace(
+            needle, '"$ROOT/{input[1]}" "$SCRATCH/refseq.fasta"', 1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertIn("root-prefixed-input:pplace_clustalo_align",
+                      self.offenders(rules))
+
+    def test_mutation_missing_resolver_source_is_detected(self):
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = '. "$ROOT/scripts/resolve_input_path.sh"\n'
+        self.assertIn(needle, text)
+        mutated = text.replace(needle, "", 1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertTrue(any(
+            item.startswith("missing-resolver-source:")
+            for item in self.offenders(rules)))
 
 
 if __name__ == "__main__":

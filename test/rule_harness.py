@@ -166,6 +166,8 @@ def load_rules(text=None):
 def _scalar(value):
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        return ",".join(str(v) for v in value)
     return str(value)
 
 
@@ -243,6 +245,10 @@ def new_workspace():
 def create_inputs(root, paths, contents=None):
     contents = contents or {}
     for path in paths:
+        if path.startswith("~"):
+            # Tilde config inputs are created explicitly by the test under
+            # its HOME; never materialize a literal "~" directory in root.
+            continue
         full = os.path.join(root, path)
         if os.path.exists(full):
             continue
@@ -470,8 +476,62 @@ elif base == "filter_len.R":
     touch("stats.len.tsv", "lenfilter_input\tlenfilter_output\tsample\n1\t1\tS1\n")
 elif base in ("phyloseq.R", "treesummarizedexperiment.R"):
     prefix = rest[0] if rest else "out"
+    for p in rest[1:4]:
+        if not os.path.exists(p) or os.path.getsize(p) == 0:
+            sys.stderr.write("stub %s: missing input: %s\n" % (base, p))
+            sys.exit(1)
+    with open(rest[3]) as fh:
+        mlines = fh.read().strip().splitlines()
+        log("stub-input %s metadata=%s" % (base, mlines[0] if mlines else ""))
     suffix = "_phyloseq.rds" if base == "phyloseq.R" else "_TreeSummarizedExperiment.rds"
     touch(prefix + suffix, "STUB-RDS\n")
+elif base == "dada2_quality.R":
+    if len(rest) < 6:
+        sys.stderr.write("stub dada2_quality: expected >= 6 args\n"); sys.exit(2)
+    prefix, qc_dir, svg_dir, args_dir, tsv_dir = rest[:5]
+    touch(os.path.join(qc_dir, prefix + "_qual_stats.pdf"), "PDF\n")
+    touch(os.path.join(svg_dir, prefix + "_qual_stats.svg"), "<svg/>\n")
+    touch(os.path.join(tsv_dir, prefix + "_qual_stats.tsv"), "cycle\tscore\n")
+    touch(os.path.join(args_dir, prefix + "_plotQualityProfile.args.txt"),
+          "plotQualityProfile\t" + rest[5] + "\nmax_files\t1\n")
+elif base == "dada2_learn_errors.R":
+    if len(rest) < 9:
+        sys.stderr.write("stub dada2_learn_errors: expected >= 9 args\n"); sys.exit(2)
+    prefix, rds_dir, qc_dir, svg_dir, args_dir, log_dir = rest[:6]
+    touch(os.path.join(rds_dir, prefix + "_1.err.rds"), "STUB-RDS\n")
+    touch(os.path.join(rds_dir, prefix + "_2.err.rds"), "STUB-RDS\n")
+    touch(os.path.join(qc_dir, prefix + "_1.err.pdf"), "PDF\n")
+    touch(os.path.join(qc_dir, prefix + "_2.err.pdf"), "PDF\n")
+    touch(os.path.join(svg_dir, prefix + "_1.err.svg"), "<svg/>\n")
+    touch(os.path.join(svg_dir, prefix + "_2.err.svg"), "<svg/>\n")
+    touch(os.path.join(qc_dir, prefix + "_1.err.convergence.txt"), "converged\n")
+    touch(os.path.join(qc_dir, prefix + "_2.err.convergence.txt"), "converged\n")
+    touch(os.path.join(log_dir, prefix + ".err.log"), "learnErrors log\n")
+    touch(os.path.join(args_dir, "learnErrors.args.txt"), "learnErrors\n")
+elif base == "dada2_remove_chimera.R":
+    if len(rest) != 5:
+        sys.stderr.write("stub dada2_remove_chimera: expected 5 args\n"); sys.exit(2)
+    if not os.path.exists(rest[0]):
+        sys.stderr.write("stub dada2_remove_chimera: missing input: " + rest[0] + "\n")
+        sys.exit(1)
+    touch(rest[1], "STUB-RDS\n")
+    touch(rest[2], "removeBimeraDenovo\tmethod=\"consensus\"\n")
+elif base == "dada2_track_stats.R":
+    if len(rest) < 2:
+        sys.stderr.write("stub dada2_track_stats: expected >= 2 args\n"); sys.exit(2)
+    for p in rest[2:]:
+        if not os.path.exists(p):
+            sys.stderr.write("stub dada2_track_stats: missing input: " + p + "\n")
+            sys.exit(1)
+    touch(rest[1], "DADA2_input\tfiltered\nS1\t1\n")
+elif base == "merge_stats.R":
+    if len(rest) != 3:
+        sys.stderr.write("stub merge_stats: expected 3 args\n"); sys.exit(2)
+    for p in rest[:2]:
+        if not os.path.exists(p):
+            sys.stderr.write("stub merge_stats: missing input: " + p + "\n")
+            sys.exit(1)
+    touch(rest[2], "sample\tpairs\nS1\t1\n")
 elif base == "dada2_merge.R":
     if len(rest) < 3:
         sys.stderr.write("stub dada2_merge: expected 3 args\n"); sys.exit(2)
@@ -489,6 +549,13 @@ elif base == "dada2_merge.R":
     touch(os.path.join(outdir, "ASV_seqs.fasta"), ">ASV_1\nACGT\n")
     touch(os.path.join(outdir, "DADA2_table.rds"), "STUB-RDS\n")
 elif base == "sbdiexport.R":
+    for p in rest[3:6]:
+        if not os.path.exists(p) or os.path.getsize(p) == 0:
+            sys.stderr.write("stub sbdiexport: missing input: %s\n" % p)
+            sys.exit(1)
+    with open(rest[5]) as fh:
+        mlines = fh.read().strip().splitlines()
+        log("stub-input sbdiexport metadata=%s" % (mlines[0] if mlines else ""))
     for fn in ("event.tsv", "dna.tsv", "emof.tsv", "asv-table.tsv"):
         touch(fn, fn + "\n")
 elif base == "sbdiexportreannotate.R":
@@ -680,18 +747,30 @@ if os.environ.get("STUB_NO_OUTPUT") == "1":
     sys.exit(0)
 prefix = None
 save = "none"
+partial = None
 i = 0
 while i < len(args):
     if args[i] == "-o" and i + 1 < len(args):
         prefix = args[i + 1]; i += 2; continue
     if args[i] == "--save_regions" and i + 1 < len(args):
         save = args[i + 1]; i += 2; continue
+    if args[i] == "--partial" and i + 1 < len(args):
+        partial = args[i + 1]; i += 2; continue
     i += 1
 if not prefix:
     sys.stderr.write("stub ITSx: missing -o\n"); sys.exit(2)
 for reg in ("full", "ITS1", "ITS2"):
-    if save == "none" or save == reg or reg == "full":
-        touch(prefix + "." + reg + ".fasta", ">ASV_1\nACGT\n")
+    if save == "none" or save == reg or reg == "full" or save == "all":
+        touch(prefix + "." + reg + ".fasta",
+              ">ASV_1\nSTUB-ITSX region=%s partial=0\nACGT\n" % reg)
+if partial is not None:
+    for reg in ("full", "ITS1", "ITS2"):
+        if reg == "full":
+            fname = prefix + ".full_and_partial.fasta"
+        else:
+            fname = prefix + "." + reg + ".full_and_partial.fasta"
+        touch(fname, ">ASV_1\nSTUB-ITSX region=%s partial=%s\nACGT\n"
+              % (reg, partial))
 touch(prefix + ".summary.txt", "ITSx summary\n")
 sys.exit(0)
 '''
@@ -713,10 +792,10 @@ while i < len(args):
     i += 1
 if not prefix:
     sys.stderr.write("stub itsxrust: missing --output\n"); sys.exit(2)
-touch(prefix + ".full.fasta", ">seq1|full:1-4\nACGT\n")
-touch(prefix + ".its1.fasta", ">seq1|its1:1-4\nACGT\n")
-touch(prefix + ".its2.fasta", ">seq1|its2:1-4\nACGT\n")
-if qc:
+touch(prefix + ".full.fasta", ">seq1|full:1-4\nFULLSEQ\n")
+touch(prefix + ".its1.fasta", ">seq1|its1:1-4\nITS1SEQ\n")
+touch(prefix + ".its2.fasta", ">seq1|its2:1-4\nITS2SEQ\n")
+if qc and os.environ.get("STUB_ITSXRUST_NO_QC") != "1":
     touch(qc, "{\"total_reads\":5,\"kept\":4,\"skipped\":1}\n")
 sys.exit(0)
 '''
