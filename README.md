@@ -41,8 +41,9 @@ tar xzf oxo-flow.tar.gz
 sudo mv oxo-flow /usr/local/bin/
 ```
 
-> Validated with **oxo-flow 0.36.1+b6702d36**: `validate` and `lint` are clean
-> and the default, SIDLE, readthrough and QIIME2 branches plan successfully
+> Validated with **oxo-flow 0.36.1+b6702d36**: `validate` reports 0 errors
+> and `lint` reports 0 errors (advisory shell-idiom/output-collision warnings
+> only), and the default, SIDLE, readthrough and QIIME2 branches plan successfully
 > (the earlier empty-scatter-domain plan failure on v0.30.1/v0.31.0 is fixed
 > by the documented non-empty `sidle_regions = "V4"` placeholder in
 > `main.oxoflow`). CI pins the v0.36.1 release tarball (see
@@ -152,7 +153,12 @@ upstream's `params` defaults):
   `qiime_ref_taxonomy_urls`, or a pre-trained `qiime_classifier`).
 - **Multi-run merge** — `merge_runs = true` makes `dada2_merge` merge
   all run-level stats/ASV tables (upstream `mergeSequenceTables`
-  branch, `repeats="error"`, `orderBy="abundance"`).
+  branch, `repeats="error"`, `orderBy="abundance"`). The rule runs under
+  `set -euo pipefail`, collects matches with `shopt -s nullglob` into bash
+  arrays, and fails closed when either glob (`results/dada2/*.stats.tsv` or
+  `intermediates/dada2/*.ASVtable.rds`) is empty instead of handing an empty
+  argument string to Rscript; declared outputs are cleared, validated
+  non-empty and removed on failure.
 - **PICRUSt2** — `picrust = true` runs functional predictions from the
   DADA2 ASV table (see fidelity table for the source-branch deviation).
 - **SBDI export** — `sbdiexport = true` writes the SBDI Sweden biodiversity
@@ -248,12 +254,31 @@ QIIME2 (default / user-classifier / classifier-with-DADA-taxonomy / skip
 flags), offline bench profile and skip-flag combinations;
 `test/test_rule_shells.py` and `test/test_qiime2_sidle_shells.py` execute
 the actual rule shells from clean scratch trees with strict boundary stubs
-(cutadapt, qiime, biom, multiqc, Rscript, python3, curl, unzip) that fail
-on missing parent directories or missing input paths, including failure/
-rerun/stale-output assertions, `<2`-taxa and empty-category warning
-branches, atomic rename links, strict mktemp-based filter_len/format_taxonomy/
-multiqc shells, the no-tree phyloseq/TSE fallback, the ITS mapping rule and
-shared-root concurrent SIDLE scatter regions; `test/test_engine_runtime.py`
+(cutadapt, qiime, biom, multiqc, fastqc, ITSx, itsxrust, gappa, epa-ng,
+clustalo, kraken2, vsearch, picrust2/add_descriptions, Rscript, python3,
+curl, unzip) that fail on missing parent directories or missing input paths,
+including failure/rerun/stale-output assertions, `<2`-taxa and empty-category
+warning branches, atomic rename links, strict mktemp-based filter_len/
+format_taxonomy/multiqc shells, the no-tree phyloseq/TSE fallback, the ITS
+mapping rule, shared-root concurrent SIDLE scatter regions, and the
+2026-12-21 hardness matrix: `dada2_merge` empty-glob branches, per-rule
+mktemp scratch cleanup and failure-on-rerun stale-output removal for every
+non-strict work-dir rule (PPLACE, phyloseq/TSE/SBDI, ITSx/ITSxRust, PICRUSt2,
+Kraken2/SINTAX/VSEARCH chains), with shell-level absolute, tilde and
+relative resolver cases for the PPLACE, phyloseq/TSE/SBDI metadata,
+SINTAX/VSEARCH and raw-dir rules (the tilde cases exercise the shell
+resolver only; the real-engine preflight boundary is asserted separately in
+`test/test_engine_paths.py`), plus `sidle_tablerecon`/SIDLE reference paths
+and the kraken2 DB, ITSx `full`/`its1`/`its2` × `its_partial` and ITSxRust region
+and no-QC-JSON branches, success and empty-output paths for the eight
+single-line Rscript wrappers, `pplace_model`, kraken2 `.tgz` and gzip-magic
+passthrough branches, mutation checks restoring the old `"$ROOT/{input[N]}"`
+prefix and dropping the resolver source line, plus the strict-shell static
+guard and its real-rule mutations in `test/test_guard.py`;
+`test/test_engine_paths.py` checks the real-engine config-path preflight
+contract (relative/absolute declared inputs execute, literal tilde declared
+inputs fail with the documented boundary, shell-only tilde runs) and
+`--workdir` source linking; `test/test_engine_runtime.py`
 executes the empty-category rule shells through the real oxo-flow engine
 (with a mutation test restoring the old exit-0/no-output shell);
 `test/test_audit_fixes.py` executes the real R helpers (ITS full-sequence
@@ -296,7 +321,7 @@ pin and upstream's 2026.4 module declaration.
 | DADA2_DENOISING | `dada2_denoising` | dada2 1.26.0 | identical `dada` (incl. `getDadaOpt` defaults) + `mergePairs` + `makeSequenceTable`; `params.sample_inference` wired to `pool =` (upstream only records it in the args file); default `pooled` adopted from upstream 3.0.0 (#1027, upstream `main.nf` `sample_inference: String = 'pooled'`; the `pool =` mapping matches `conf/modules.config` pseudo/TRUE/FALSE); `mergepairs_strategy` supports `merge`, `concatenate` and upstream-faithful `consensus` (merge + `justConcatenate` reconciled at the `mergepairs_consensus_percentile_cutoff` overlap quantile, with the configurable `mergepairs_consensus_*` defaults; invalid values fail closed); `seed` applied via `set.seed()` at the start of denoising; input FASTQs come from the rule's declared current-sample inputs (explicit args, no directory glob), so stale files in `intermediates/dada2` cannot enter the ASV table; strict shell + output cleanup; retries=3 (upstream `error_retry`), 48h limit (`process_long`) |
 | DADA2_RMCHIMERA | `dada2_rmchimera` | dada2 1.26.0 | identical `removeBimeraDenovo` args |
 | DADA2_STATS | `dada2_stats` | dada2 1.26.0 | identical read-tracking table, with two scientific fixes beyond the upstream transcription: the `nonchim` column is read from the post-chimera `.ASVtable.rds` (produced by `dada2_rmchimera`) instead of the pre-chimera `.seqtab.rds`, and dotted sample names (e.g. `sample.one`) are normalized consistently by stripping only known read-file suffixes (`scripts/dada2_stats_helpers.R`) instead of truncating at the first `.`; the multi-sample branch merges per-stage counts on that normalized key (upstream 3.1.0 #1057 fixed the positional-cbind prefix-mislabeling only) |
-| DADA2_MERGE | `dada2_merge` | dada2 1.26.0 / r-digest 0.6.36 (envs/dada2.yaml pinned to the latest r-base 4.2 build; the upstream module lock pins 0.6.39, which only builds for r-base >=4.4) | both branches: single-run path, and `merge_runs = true` merges all run-level stats/ASV tables (unique rbind + `mergeSequenceTables` `repeats="error", orderBy="abundance", tryRC=FALSE`); the port passes the run-level files as argv (upstream globs `*.stats.tsv`/`*.ASVtable.rds` in its cwd) — see `scripts/dada2_merge.R` |
+| DADA2_MERGE | `dada2_merge` | dada2 1.26.0 / r-digest 0.6.36 (envs/dada2.yaml pinned to the latest r-base 4.2 build; the upstream module lock pins 0.6.39, which only builds for r-base >=4.4) | both branches: single-run path, and `merge_runs = true` merges all run-level stats/ASV tables (unique rbind + `mergeSequenceTables` `repeats="error", orderBy="abundance", tryRC=FALSE`); the port passes the run-level files as argv (upstream globs `*.stats.tsv`/`*.ASVtable.rds` in its cwd) — see `scripts/dada2_merge.R`. Strict shell with `nullglob` arrays and explicit non-empty glob checks (no `ls | tr` command substitution), stale-output clearing, non-empty output validation and an EXIT cleanup trap (2026-12-21 audit A1) |
 | ITSX_CUTASV | `itsx_cutasv` | itsx 1.1.3 (envs/itsx.yaml) | identical `ITSx` call (`--save_regions` from `cut_its`, `--partial` from `its_partial`); the config-dependent outfile is copied to the fixed `intermediates/itsx/ASV_ITS_seqs.fasta` so downstream rules have static inputs |
 | ITSXRUST_CUTASV | `itsxrust_cutasv` | itsxrust 0.3.0 + hmmer 3.4 (envs/itsxrust.yaml; upstream module env pins both) | identical `itsxrust extract` (HMM from `share/itsxrust/hmm/F.hmm`), same region outputs + `sed` header cleanup; upstream module was bumped to itsxrust 0.3.0 (`quay.io/biocontainers/itsxrust:0.3.0--h70df5c0_0`) with upstream 3.0.0 (#1035 — ~6x lower peak memory, extraction output unchanged per upstream) |
 | FILTER_LEN_ITSX | `filter_len_itsx` | biostrings 2.66.0 (R 4.2 build; upstream `modules/local/filter_len/environment.yml` pins bioconductor-biostrings 2.58.0 on r-base 4.0.3) | the FILTER_LEN module's inline R transcribed to `scripts/filter_len.R` (upstream ships it inline in `modules/local/filter_len.nf` at 2.18.0, `modules/local/filter_len/main.nf` from 3.x — there is no `bin/filter_len.R`) with the ITSX `ext.args` folded in (the `withName: FILTER_LEN_ITSX` block pins `ext.min_len_asv = 50`; the module default max is 1000000), argv-adapted for the shared workdir; strict shell with a per-run `mktemp -d` scratch directory, stale-output clearing, output validation and an EXIT trap |
@@ -312,9 +337,9 @@ pin and upstream's 2026.4 module declaration.
 | QIIME2_PREPTAX (incl. EXTRACT + TRAIN) | `qiime2_preptax` | qiime2 2026.1 (envs/qiime2.yaml; upstream 2026.4) | identical: downloads the `qiime_ref_taxonomy_urls` qza pair, `bin/taxref_reformat_qiime_silva138.sh`, imports, `extract-reads` with `primer_fwd`/`primer_rev` (upstream meta keys renamed in 3.0.0 #1027/#1028, the rendered command is unchanged), `fit-classifier-naive-bayes` → `intermediates/qiime2/classifier.qza`; also runs when a user-supplied `qiime_classifier` is set and stages that file to the same declared `classifier.qza` path (skips download/training; upstream renamed `--classifier` → `--qiime_classifier` in 3.0.0 #1027), so `qiime2_classify`'s declared input always has a producer; strict shell with schema/primer/file checks and stale cleanup |
 | QIIME2_TAXONOMY (classify) | `qiime2_classify` | qiime2 2026.1 (envs/qiime2.yaml; upstream 2026.4) | identical `classify-sklearn --p-n-jobs` + tabulate + export to `results/qiime2/taxonomy/`; consumes the staged `intermediates/qiime2/classifier.qza` (trained by preptax or staged from `qiime_classifier`); strict shell with directory creation, stale-output cleanup and fail-closed output validation. In classifier mode the DADA2-taxonomy import (`qiime2_intax`) is gated off and the classifier taxonomy takes over the same `intermediates/qiime2/taxonomy.qza` path. The gate encodes the upstream dispatch priority: classify is skipped when the pplace-pair, SINTAX or Kraken2 branch is active (they rank above native QIIME2) but not by the VSEARCH LCA branch (ranks below — native wins the shared `taxonomy.qza` slot via the `qiime2_intax_vsearch_lca` gate while the vsearch per-tool objects are still produced) |
 | PICRUST | `picrust` | picrust2 2.6.3 (envs/picrust2.yaml) | identical `picrust2_pipeline.py -t epa-ng --remove_intermediate --in_traits EC,KO` + `add_descriptions.py` ×3 (EC/KO/METACYC); the upstream source-message file (filename == message text) is written as `picrust_message.txt`; resource hint process_high + process_medium_memory = 10 cpus / 50G |
-| FASTA_NEWICK_EPANG_GAPPA as PPLACE_STANDARD (clustalo branch) | `pplace_clustalo_align`, `pplace_epang_split`, `pplace_epang_place`, `pplace_gappa_graft`, `pplace_gappa_heattree` | clustalo 1.2.4 (envs/clustalo.yaml), epa-ng 0.3.8 (envs/epa-ng.yaml), gappa 0.9.0 (envs/gappa.yaml) | upstream profile-aligns query to the reference alignment with clustalo (`--profile1`), splits with `epa-ng --split fullaln.fa refphylogeny.tree`, places with `epa-ng --ref-msa --tree --query` (jplace gz), grafts with `gappa examine graft` and renders the per-branch heat tree (`examine heat-tree` + the `grep '^ *At'` colours step) — all args identical; with upstream 3.0.0/3.1.0 the port adopted the nf-core module bumps: the clustalo compressed branch ends `… >(pigz …) && wait $!` (the module fix for truncated `.aln.gz` when the shell does not wait for the process substitution) and the gappa rules pin `gappa:0.9.0--h077b44d_0` (upstream was 0.9.0 since the #1089 module update); upstream's hmmer/mafft alignmethod branches and the `pplace_sheet` variant are not ported (the clustalo/standard path is the upstream default, `pplace_alnmethod = 'clustalo'`) |
+| FASTA_NEWICK_EPANG_GAPPA as PPLACE_STANDARD (clustalo branch) | `pplace_clustalo_align`, `pplace_epang_split`, `pplace_epang_place`, `pplace_gappa_graft`, `pplace_gappa_heattree` | clustalo 1.2.4 (envs/clustalo.yaml), epa-ng 0.3.8 (envs/epa-ng.yaml), gappa 0.9.0 (envs/gappa.yaml) | upstream profile-aligns query to the reference alignment with clustalo (`--profile1`), splits with `epa-ng --split fullaln.fa refphylogeny.tree`, places with `epa-ng --ref-msa --tree --query` (jplace gz), grafts with `gappa examine graft` and renders the per-branch heat tree (`examine heat-tree` + the `grep '^ *At'` colours step) — all args identical; with upstream 3.0.0/3.1.0 the port adopted the nf-core module bumps: the clustalo compressed branch writes `ASV.aln.fa`, validates it, then compresses with `pigz -p {threads} -c` (or `gzip -c` when pigz is absent), checks the `.gz` is non-empty and atomically publishes it (avoiding the upstream process-substitution truncation race without `… >(pigz …) && wait $!`) and the gappa rules pin `gappa:0.9.0--h077b44d_0` (upstream was 0.9.0 since the #1089 module update); upstream's hmmer/mafft alignmethod branches and the `pplace_sheet` variant are not ported (the clustalo/standard path is the upstream default, `pplace_alnmethod = 'clustalo'`) |
 | FORMAT_PPLACETAX as PPLACEFORMATTAX_STANDARD | `pplace_format_tax`, `pplace_reformat_tax` | dada2 env (envs/dada2.yaml) / pandas 1.1.5 (envs/pandas.yaml) | identical per-ASV max-LWR selection (single max → fewer taxopath entries → iterative suffix reduction) producing `*.per_query_unique.tsv` + `{pplace_name}.taxonomy.tsv` (upstream FORMAT_PPLACETAX, the module's inline R extracted into `scripts/format_pplacetax.R` — the 2.18.0-era `modules/local/format_pplacetax.nf`, argv-adapted as the script's header self-labels); `pplace_reformat_tax` runs the PHYLOSEQ_INTAX helper `reformat_tax_for_phyloseq.py` (pandas 1.1.5 container matches upstream `phyloseq_intax.nf`) to build the per-tool phyloseq/TSE input |
-| KRAKEN2_TAXONOMY_WF | `kraken2_db_prep`, `kraken2_classify`, `kraken2_format_taxresults` | kraken2 2.1.6 + coreutils 9.5 + pigz 2.8 (envs/kraken2.yaml; upstream module env, replacing the `kraken2_coreutils_pigz` Wave container), r-base 4.2.1 (envs/r-base.yaml) | upstream UNTARs a `.tar.gz`/`.tgz` DB or accepts a directory (non-tar/dir inputs error); the port's `kraken2_db_prep` stages a pre-built directory and writes a `db.ready` pointer. Classify args identical (`--use-names --confidence` from `kraken2_confidence`); FORMAT_TAXRESULTS_KRAKEN2 extracted from the 2.18.0-era `modules/local/format_taxresults_kraken2.nf` inline R with the argv/versions.yml adaptations the port script self-labels (R) with the default `taxlevels = "D,P,C,O,F,G,S"`, emitting the `.keys/.complete/.tsv/.into-qiime2.tsv` table set |
+| KRAKEN2_TAXONOMY_WF | `kraken2_db_prep`, `kraken2_classify`, `kraken2_format_taxresults` | kraken2 2.1.6 + coreutils 9.5 + pigz 2.8 (envs/kraken2.yaml; upstream module env, replacing the `kraken2_coreutils_pigz` Wave container), r-base 4.2.1 (envs/r-base.yaml) | upstream UNTARs a `.tar.gz`/`.tgz` DB or accepts a directory (non-tar/dir inputs error); the port's `kraken2_db_prep` stages a pre-built directory and writes a `db.ready` pointer. Classify args identical (`--use-names --confidence` from `kraken2_confidence`); FORMAT_TAXRESULTS_KRAKEN2 extracted from the 2.18.0-era `modules/local/format_taxresults_kraken2.nf` inline R with the argv/versions.yml adaptations the port script self-labels (R) with the default `taxlevels = "D,P,C,O,F,G,S"`, emitting the `.keys/.complete/.tsv/.into-qiime2.tsv` table set. All three rules run under `set -euo pipefail` in per-run `mktemp -d` scratch dirs (db_prep stages the persistent DB in `work/kraken2_db_prep`, cleared before each run and kept as the `db.ready` target), validate tool outputs before atomic publish and remove stale outputs on failure; the 2026-12-21 audit additionally fixed the missing `ASV_tax` prefix argument on the `format_taxresults_kraken2.R` call (the script expects `<prefix> <report> <classifiedreads> <taxlevels>`) |
 | SINTAX_TAXONOMY_WF | `sintax_format_db`, `sintax_classify`, `sintax_format_tax` | `envs/biocontainers-base.yaml` (POSIX tools reproducing the legacy `docker.io/biocontainers/biocontainers:v1.2.0_cv1` FORMAT_TAXONOMY image and `biocontainers/python:3.9` helper; upstream 3.1.0 declares the Seqera lock image — #1086 — so the legacy tool set is a documented baseline-era deviation, like `nf-core/ubuntu:20.04`), vsearch 2.31.0 (envs/vsearch.yaml) | `sintax_format_db` replicates FORMAT_TAXONOMY_SINTAX's gzip magic-byte check (`head -c2 | od -An -t u1` == "31 139" → `cp -fL` else `gzip -c`) and the `ref_taxonomy_*.txt` "dbversion label: user_supplied" bookkeeping; classify args identical (`--gzip_decompress --sintax_cutoff {config.sintax_cutoff} --randseed {seed} --tabbedout`; upstream `conf/modules.config` ext.args — 2.18.0 hard-coded `--sintax_cutoff 0.8`, 3.0.0 #1066 parameterized it as `${params.sintax_cutoff}` with the same 0.8 default, mirrored by the port's `sintax_cutoff` config key); the converter script (`bin/convert_sintax_output.py`, verbatim from the 2.18.0 baseline — the 3.1.0 version extends the rank-prefix-stripping regex with the `t` rank and an anchored rewrite, which the port's 2.18.0-form input does not need) normalizes to the per-ASV table. Upstream's `ASV_tax_ITS_tax…` cut_its name switch does not exist in the port (single output path per rule). Upstream 3.1.0 #1123 additionally admits the DADA2 database catalogue for `--sintax_ref_taxonomy` — the port only implements the custom-file path (`sintax_ref_tax_custom`), so the catalogue is not ported |
 | VSEARCH_LCA_TAXONOMY_WF | `vsearch_lca_format_db`, `vsearch_lca_classify`, `vsearch_lca_format_tax` | `envs/biocontainers-base.yaml` (POSIX tools reproducing the legacy `docker.io/biocontainers/biocontainers:v1.2.0_cv1` FORMAT_TAXONOMY image and `biocontainers/python:3.9` helper; upstream 3.1.0 declares the Seqera lock image — #1086 — so the legacy tool set is a documented baseline-era deviation, like `nf-core/ubuntu:20.04`), vsearch 2.31.0 (envs/vsearch.yaml) | same FORMAT_TAXONOMY gzip check as the SINTAX rule; classify args identical (`--usearch_global --id {vsearch_lca_id} --gzip_decompress --top_hits_only --output_no_hits --maxaccepts/--maxrejects/--lca_cutoff/--query_cov from config --n_mismatch --notrunclabels`, ext.args from upstream `conf/modules.config` — 3.1.0 appends `--blast6out ${meta.id}.txt` per #1070 and publishes the raw hit table alongside the LCA output: adopted as `--blast6out ASV_tax.txt` + the `intermediates/vsearch_lca/ASV_tax_vsearch_lca.txt` output); the converter script (`bin/convert_vsearch_lca_output.py`) expands the LCA lineages over the default `vsearch_lca_taxlevels` — synced to the 3.1.0 version (resolves the `d:`/`k:` top-rank prefixes against the taxlevels instead of hard-coding Kingdom; behaviour unchanged for the port's Kingdom-first default) |
 | QIIME2_INTAX (per-chain variants) | `qiime2_intax_pplace`, `qiime2_intax_sintax`, `qiime2_intax_kraken2`, `qiime2_intax_vsearch_lca` | qiime2 2026.1 (envs/qiime2.yaml; upstream 2026.4) | identical imports into the shared `intermediates/qiime2/taxonomy.qza` slot (each branch's gate is mutually exclusive per the upstream dispatch priority); pplace/sintax/vsearch use the same `bin/parse_dada2_taxonomy.r` path as `qiime2_intax`; the kraken2 variant replicates the upstream quirk where KRAKEN2_TAXONOMY_WF's qiime2_tsv keeps its header row and QIIME2_INTAX_KRAKEN2 runs an empty script (plain `cp`) — imported as HeaderlessTSV with the header consumed as a data row, exactly as upstream carries it |
@@ -529,6 +554,110 @@ Other notes:
     single-database (SBDI-GTDB R11-RS232-1, chunksize default 10000) and
     default-parameter configuration, so the port stays faithful without
     them until they can be ported with fixtures + live coverage.
+
+## Shell hardening (2026-12-21 audit)
+
+Every one of the 100 rule shells starts with `set -euo pipefail` (enforced by
+`test/test_guard.py`, including mutation tests that remove the line, clear a
+work scratch dir, drop an EXIT trap, restore a `$(ls ... | tr ...)`
+substitution or remove a direct/transitive script input and assert the guard
+fails). Scratch handling is exact:
+- 29 rules use a per-run `mktemp -d` scratch directory with an `EXIT` trap:
+  26 under `$ROOT/work/.<rule>.XXXXXX` (`cutadapt`, `itsx_cutasv`,
+  `itsxrust_cutasv`, `kraken2_classify`, `kraken2_format_taxresults`,
+  `phyloseq`, `phyloseq_pplace`, `picrust`, the eight `pplace_*` rules
+  (`pplace_clustalo_align`, `pplace_epang_split`, `pplace_epang_place`,
+  `pplace_gappa_graft`, `pplace_gappa_assign`, `pplace_gappa_heattree`,
+  `pplace_format_tax`, `pplace_reformat_tax`), `sbdiexport`,
+  `sbdiexportreannotate`, `sintax_classify`, `sintax_format_db`,
+  `sintax_format_tax`, `treesummarizedexperiment`, `tse_pplace`,
+  `vsearch_lca_classify`, `vsearch_lca_format_db`,
+  `vsearch_lca_format_tax`), plus three under `${TMPDIR:-/tmp}`
+  (`filter_len_itsx`, `format_taxonomy`, `multiqc`).
+  `rename_raw_data_files` uses `mktemp` for its atomic symlink temp file.
+- 55 rules use a cleared fixed `work/<rule>` directory (cleared before each
+  run; **not** mktemp-isolated): the 29 `qiime2_*` rules and 14 `sidle_*`
+  rules, `dada2_taxonomy`, `dada2_taxonomy_its`, `kraken2_db_prep` (persistent
+  `work/kraken2_db_prep` because `db.ready` points at it),
+  `phyloseq_kraken2`, `phyloseq_sintax`, `phyloseq_vsearch_lca`,
+  `tse_kraken2`, `tse_sintax`, `tse_vsearch_lca`, `summary_report`,
+  `trunclen_fw`, `trunclen_rv`. `dada2_taxonomy`, `dada2_taxonomy_its`,
+  `trunclen_fw` and `trunclen_rv` remove their fixed scratch dir on exit;
+  `summary_report` removes `work/summary_report` (and a partial report) on
+  failure but keeps it on success like the other cleared fixed dirs.
+- 3 rules have no EXIT trap: `dada2_denoising`, `dada2_filtntrim`,
+  `download_taxonomy_db`. They use no temp/scratch directory; the first two
+  clear declared outputs before running and let the tools write them directly
+  (the engine verifies declared outputs), and `download_verified_gz.sh`
+  manages `.part`/`.source_url` resume state and validates `gzip -t` before
+  publishing.
+
+Declared outputs are cleared before a rerun and hardened shells validate
+tool products non-empty. 30 of the 100 shells publish declared outputs via a
+destination-local `.tmp.$$` temporary followed by `mv -f`: the 26
+mktemp-scratch rules listed above (all except `filter_len_itsx`,
+`format_taxonomy`, `multiqc`) plus `cutadapt_summary`,
+`cutadapt_summary_merge`, `kraken2_db_prep` and `summary_report`. 10 more
+(`fastqc`, `merge_stats`, `dada2_merge`, `dada2_err`, `dada2_quality_fw`,
+`dada2_quality_rv`, `dada2_quality_fw_preprocessed`,
+`dada2_quality_rv_preprocessed`, `dada2_rmchimera`, `dada2_stats`) mention
+`.tmp.$$` only when clearing stale files and let the tool write declared
+paths directly (their EXIT traps remove partial declared outputs on failure).
+The remaining 60 shells write declared outputs directly (`mv` from scratch
+for `filter_len_itsx`/`format_taxonomy`/`multiqc`, Rscript/QIIME2/SIDLE
+tools, `run_chunked_taxonomy.sh`) and therefore do **not** have universal
+atomic no-partial-output semantics on failure; the 3 trap-less rules above
+are among these direct writers and rely on stale-output clearing and engine
+output verification. Rules with an EXIT trap clean their per-run scratch and
+remove partial declared outputs on failure where the cleanup lists them
+(e.g. `cutadapt`, `summary_report`, `trunclen_fw`/`trunclen_rv`,
+`dada2_taxonomy`/`dada2_taxonomy_its`; QIIME2/SIDLE cleanup traps remove
+declared outputs on failure). The single-line wrappers (`fastqc`,
+`cutadapt_summary*`, `dada2_quality_*`, `dada2_err`, `dada2_rmchimera`,
+`dada2_stats`, `merge_stats`) follow the clear/validate/cleanup contract.
+
+Config-supplied paths: the engine's missing-input preflight resolves declared
+rule `input` paths against the workflow root (relative) or accepts absolute
+paths; it does **not** expand `~`. Any path-valued config key that appears in
+a scheduled rule's declared `input` — `metadata_file`, `pplace_aln`,
+`pplace_tree`,
+`pplace_taxonomy`, `sintax_ref_tax_custom`, `vsearch_lca_ref_tax_custom`,
+`kraken2_ref_tax_custom`, `raw_dir`, `sidle_ref_tax_custom`,
+`sidle_ref_tree_custom` — must therefore be relative to the workflow root or
+absolute (for staged bench/home references pass the expanded absolute path,
+e.g. `--arg metadata_file="$HOME/oxo-bench/refdata/<repo>/metadata.tsv"`).
+A literal `~/...` in a declared input is rejected by engine preflight before
+any shell runs (e.g. `rule 'sbdiexport': input '~/refs/metadata.tsv' does not
+exist and no rule produces it`), on both engine v0.36.1 and v0.38.0; this is
+an engine boundary, not a shell limitation. The shell resolver
+(`scripts/resolve_input_path.sh`: relative -> `$ROOT/...`, absolute
+unchanged, `~`/`~/...` -> `$HOME/...`) is used by the staging/direct config
+paths (`kraken2_db_prep`, `qiime2_preptax`, `sidle_db_prep`,
+`sidle_indbaligned`, `sidle_treerecon`, `sidle_tablerecon`, and the
+scratch-staging rules), so literal `~` still works for shell-only config
+paths that never enter engine preflight (e.g. `qiime_classifier` on
+`qiime2_preptax`, and `sidle_ref_seq_custom`/`sidle_ref_aln_custom` when the
+declared SIDLE tax/tree paths are relative or absolute).
+`test/test_guard.py` forbids the old `"$ROOT/{input[N]}"`/`"$ROOT/{config.*}"`
+prefix (which broke absolute paths), requires any rule using the resolver to
+source it, and requires every workflow script invoked directly or
+transitively by a rule shell (including nested calls inside helper scripts
+such as `run_chunked_taxonomy.sh` -> `dada2_assign_taxonomy.R`/
+`dada2_add_species.R`, and sourced R helpers such as `rank_columns.R`,
+`dada2_stats_helpers.R`, `filtered_pairs.R`, `consensus_merge.R`) to be
+declared in that rule's `input` so the engine's `--workdir` source linker
+symlinks it. `test/test_rule_shells.py` executes the shell-level
+relative/absolute/tilde cases, proves the old prefix fails, covers cutadapt
+0-byte-output failure/atomic-publish cleanup and scratch-trap mutation
+checks, and exercises `dada2_taxonomy`/`dada2_taxonomy_its` scratch cleanup
+on success and injected failure; `test/test_engine_paths.py` asserts the
+real-engine contract: relative and absolute declared config inputs run
+end-to-end, literal tilde declared inputs fail preflight with the documented
+error (while a shell-only `qiime_classifier=~/...` runs through the engine),
+and representative real shells (`phyloseq`, `cutadapt_summary`, `cutadapt`,
+`pplace_clustalo_align`, `qiime2_metadata_categories`, `qiime2_preptax`,
+`dada2_taxonomy`, `dada2_taxonomy_its`) run from an external `--workdir`
+with the resolver and nested/helper scripts symlinked.
 
 ## Test
 

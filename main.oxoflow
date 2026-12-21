@@ -212,11 +212,12 @@ memory = "1G"
 [[rules]]
 name = "rename_raw_data_files"
 description = "Rename raw data files to consistent _1/_2.fastq.gz soft-link names"
-input = ["{config.raw_dir}/{sample}_R1.fastq.gz", "{config.raw_dir}/{sample}_R2.fastq.gz"]
+input = ["{config.raw_dir}/{sample}_R1.fastq.gz", "{config.raw_dir}/{sample}_R2.fastq.gz", "scripts/resolve_input_path.sh"]
 output = ["intermediates/renamed/{sample}_1.fastq.gz", "intermediates/renamed/{sample}_2.fastq.gz"]
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 mkdir -p "$ROOT/intermediates/renamed"
 PUBLISH_OK=0
 TMPLINK=""
@@ -229,7 +230,7 @@ cleanup() {
     return "$status"
 }
 trap cleanup EXIT
-for src in "{input[0]}" "{input[1]}"; do
+for src in "$(resolve_input_path "{input[0]}")" "$(resolve_input_path "{input[1]}")"; do
     [ -f "$src" ] || { echo "ERROR: raw input missing: $src" >&2; exit 1; }
 done
 link_abs() {
@@ -246,8 +247,8 @@ link_abs() {
     [ -f "$ROOT/$dst" ] || { echo "ERROR: symlink target missing: $dst" >&2; exit 1; }
     [ "$(readlink "$ROOT/$dst")" = "$abs" ] || { echo "ERROR: stale symlink target: $dst" >&2; exit 1; }
 }
-link_abs "{input[0]}" "{output[0]}"
-link_abs "{input[1]}" "{output[1]}"
+link_abs "$(resolve_input_path "{input[0]}")" "{output[0]}"
+link_abs "$(resolve_input_path "{input[1]}")" "{output[1]}"
 PUBLISH_OK=1
 '''
 tags = ["rename", "preprocessing"]
@@ -275,7 +276,24 @@ output = [
     "results/fastqc/{sample}_2_fastqc.html",
     "results/fastqc/{sample}_2_fastqc.zip",
 ]
-shell = "fastqc --quiet --threads {threads} --memory 1536 -o results/fastqc {input[0]} {input[1]}"
+shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+fastqc --quiet --threads {threads} --memory 1536 -o results/fastqc {input[0]} {input[1]}
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: fastqc did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
+'''
 tags = ["qc"]
 
 [rules.environment]
@@ -293,7 +311,7 @@ memory = "3G"
 [[rules]]
 name = "cutadapt"
 description = "Primer trimming with cutadapt on renamed reads"
-input = ["intermediates/renamed/{sample}_1.fastq.gz", "intermediates/renamed/{sample}_2.fastq.gz"]
+input = ["intermediates/renamed/{sample}_1.fastq.gz", "intermediates/renamed/{sample}_2.fastq.gz", "scripts/revcomp.py"]
 output = [
     "intermediates/cutadapt/{sample}.trimmed_1.trim.fastq.gz",
     "intermediates/cutadapt/{sample}.trimmed_2.trim.fastq.gz",
@@ -301,12 +319,24 @@ output = [
 ]
 shell = '''
 set -euo pipefail
+ROOT="$PWD"
 if [ "{config.illumina_pe_readthrough}" = "true" ] && { [ -z "{config.primer_fwd}" ] || [ -z "{config.primer_rev}" ]; }; then
     echo "ERROR: illumina_pe_readthrough requires non-empty primer_fwd and primer_rev" >&2
     exit 1
 fi
-mkdir -p work/cutadapt results/cutadapt intermediates/cutadapt
-rm -f work/cutadapt/{sample}.basic_1.fastq.gz work/cutadapt/{sample}.basic_2.fastq.gz {output[0]} {output[1]} {output[2]}
+mkdir -p "$ROOT/work" "$ROOT/results/cutadapt" "$ROOT/intermediates/cutadapt"
+SCRATCH=$(mktemp -d "$ROOT/work/.cutadapt.{sample}.XXXXXX")
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
 args=""
 if [ -n "{config.primer_fwd}" ]; then args="$args -g {config.primer_fwd}"; fi
 if [ -n "{config.primer_rev}" ]; then args="$args -G {config.primer_rev}"; fi
@@ -315,8 +345,10 @@ if [ -n "{config.primer_rev}" ]; then args="$args -G {config.primer_rev}"; fi
 # emptied the fixture — 20-byte gzips, DADA2 saw zero reads).
 DISCARD=""
 if [ -n "$args" ]; then DISCARD="--discard-untrimmed"; fi
-# basic pass (upstream CUTADAPT_BASIC); outputs land in the shared workdir
-cutadapt --cores {threads} --minimum-length 1 -O {config.cutadapt_min_overlap} -e {config.cutadapt_max_error_rate} $args $DISCARD -o work/cutadapt/{sample}.basic_1.fastq.gz -p work/cutadapt/{sample}.basic_2.fastq.gz {input[0]} {input[1]} > {output[2]}
+# basic pass (upstream CUTADAPT_BASIC) in per-run scratch; outputs are
+# validated then published atomically so a failed tool cannot leave a
+# 0-byte declared log/output.
+cutadapt --cores {threads} --minimum-length 1 -O {config.cutadapt_min_overlap} -e {config.cutadapt_max_error_rate} $args $DISCARD -o "$SCRATCH/basic_1.fastq.gz" -p "$SCRATCH/basic_2.fastq.gz" {input[0]} {input[1]} > "$SCRATCH/basic.log"
 # illumina_pe_readthrough: second read-through pass removes the reverse-complement
 # primers from the trimmed reads (upstream CUTADAPT_READTHROUGH,
 # ext.args -a primer_rev_revcomp -A primer_fwd_revcomp); DADA2 then runs
@@ -328,12 +360,20 @@ if [ "{config.illumina_pe_readthrough}" = "true" ]; then
         echo "ERROR: revcomp produced an empty primer" >&2
         exit 1
     fi
-    cutadapt --cores {threads} --minimum-length 1 -O {config.cutadapt_min_overlap} -e {config.cutadapt_max_error_rate} -a "$RV_REVCOMP" -A "$FW_REVCOMP" -o {output[0]} -p {output[1]} work/cutadapt/{sample}.basic_1.fastq.gz work/cutadapt/{sample}.basic_2.fastq.gz >> {output[2]}
+    cutadapt --cores {threads} --minimum-length 1 -O {config.cutadapt_min_overlap} -e {config.cutadapt_max_error_rate} -a "$RV_REVCOMP" -A "$FW_REVCOMP" -o "$SCRATCH/final_1.fastq.gz" -p "$SCRATCH/final_2.fastq.gz" "$SCRATCH/basic_1.fastq.gz" "$SCRATCH/basic_2.fastq.gz" >> "$SCRATCH/basic.log"
 else
-    mv work/cutadapt/{sample}.basic_1.fastq.gz {output[0]}
-    mv work/cutadapt/{sample}.basic_2.fastq.gz {output[1]}
+    cp "$SCRATCH/basic_1.fastq.gz" "$SCRATCH/final_1.fastq.gz"
+    cp "$SCRATCH/basic_2.fastq.gz" "$SCRATCH/final_2.fastq.gz"
 fi
-[ -s {output[0]} ] && [ -s {output[1]} ] && [ -f {output[2]} ] || { echo "ERROR: cutadapt outputs missing/empty" >&2; exit 1; }
+[ -s "$SCRATCH/final_1.fastq.gz" ] && [ -s "$SCRATCH/final_2.fastq.gz" ] && [ -f "$SCRATCH/basic.log" ] || { echo "ERROR: cutadapt outputs missing/empty" >&2; exit 1; }
+cp "$SCRATCH/final_1.fastq.gz" "$ROOT/{output[0]}.tmp.$$"
+cp "$SCRATCH/final_2.fastq.gz" "$ROOT/{output[1]}.tmp.$$"
+cp "$SCRATCH/basic.log" "$ROOT/{output[2]}.tmp.$$"
+mv -f "$ROOT/{output[0]}.tmp.$$" "$ROOT/{output[0]}"
+mv -f "$ROOT/{output[1]}.tmp.$$" "$ROOT/{output[1]}"
+mv -f "$ROOT/{output[2]}.tmp.$$" "$ROOT/{output[2]}"
+[ -s "$ROOT/{output[0]}" ] && [ -s "$ROOT/{output[1]}" ] && [ -f "$ROOT/{output[2]}" ] || { echo "ERROR: published cutadapt outputs missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["trimming"]
 
@@ -351,12 +391,37 @@ memory = "6G"
 [[rules]]
 name = "cutadapt_summary"
 description = "Summarize cutadapt trimming stats from all log files"
-input = []
+input = ["scripts/cutadapt_summary.py"]
 expand_inputs = [
     { pattern = "results/cutadapt/{sample}.trimmed.cutadapt.log", variables = { sample = "config.samples_list" } },
 ]
 output = ["intermediates/cutadapt/cutadapt_standard_summary.tsv"]
-shell = "python3 scripts/cutadapt_summary.py paired_end {input} > {output[0]}"
+shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+python3 scripts/cutadapt_summary.py paired_end "${DATA_INPUTS[@]}" > "$ROOT/{output[0]}.tmp.$$"
+[ -s "$ROOT/{output[0]}.tmp.$$" ] || { echo "ERROR: cutadapt_summary produced empty output" >&2; exit 1; }
+mv -f "$ROOT/{output[0]}.tmp.$$" "$ROOT/{output[0]}"
+PUBLISH_OK=1
+'''
 tags = ["summary"]
 
 [rules.environment]
@@ -374,7 +439,26 @@ name = "cutadapt_summary_merge"
 description = "Publish cutadapt summary as cutadapt_summary.tsv"
 input = ["intermediates/cutadapt/cutadapt_standard_summary.tsv"]
 output = ["results/cutadapt/cutadapt_summary.tsv"]
-shell = "cp {input[0]} {output[0]}"
+shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+[ -s "{input[0]}" ] || { echo "ERROR: missing or empty input: {input[0]}" >&2; exit 1; }
+cp "{input[0]}" "$ROOT/{output[0]}.tmp.$$"
+[ -s "$ROOT/{output[0]}.tmp.$$" ] || { echo "ERROR: cutadapt_summary_merge produced empty output" >&2; exit 1; }
+mv -f "$ROOT/{output[0]}.tmp.$$" "$ROOT/{output[0]}"
+PUBLISH_OK=1
+'''
 tags = ["summary"]
 
 [rules.environment]
@@ -391,7 +475,7 @@ memory = "1G"
 [[rules]]
 name = "dada2_quality_fw"
 description = "DADA2 plotQualityProfile on forward trimmed reads"
-input = []
+input = ["scripts/dada2_quality.R"]
 expand_inputs = [
     { pattern = "intermediates/cutadapt/{sample}.trimmed_1.trim.fastq.gz", variables = { sample = "config.samples_list" } },
 ]
@@ -401,7 +485,31 @@ output = [
     "results/dada2/QC/svg/FW_qual_stats.svg",
     "results/dada2/args/FW_plotQualityProfile.args.txt",
 ]
-shell = "Rscript scripts/dada2_quality.R FW results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}"
+shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_quality.R FW results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' "${DATA_INPUTS[@]}"
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_fw did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
+'''
 tags = ["qc", "dada2"]
 
 [rules.environment]
@@ -414,7 +522,7 @@ memory = "3G"
 [[rules]]
 name = "dada2_quality_rv"
 description = "DADA2 plotQualityProfile on reverse trimmed reads"
-input = []
+input = ["scripts/dada2_quality.R"]
 expand_inputs = [
     { pattern = "intermediates/cutadapt/{sample}.trimmed_2.trim.fastq.gz", variables = { sample = "config.samples_list" } },
 ]
@@ -424,7 +532,31 @@ output = [
     "results/dada2/QC/svg/RV_qual_stats.svg",
     "results/dada2/args/RV_plotQualityProfile.args.txt",
 ]
-shell = "Rscript scripts/dada2_quality.R RV results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}"
+shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_quality.R RV results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' "${DATA_INPUTS[@]}"
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_rv did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
+'''
 tags = ["qc", "dada2"]
 
 [rules.environment]
@@ -441,19 +573,32 @@ memory = "3G"
 [[rules]]
 name = "trunclen_fw"
 description = "Find truncation length for forward reads (0 under illumina_pe_readthrough)"
-input = ["intermediates/dada2/QC/FW_qual_stats.tsv"]
+input = ["intermediates/dada2/QC/FW_qual_stats.tsv", "scripts/trunclen.py"]
 output = ["intermediates/dada2/trunclenf.txt"]
 shell = '''
 set -euo pipefail
-mkdir -p work/trunclen_fw intermediates/dada2
-rm -f {output[0]} work/trunclen_fw/trunclenf.txt
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -f "$ROOT/{output[0]}"
+    fi
+    rm -rf "$ROOT/work/trunclen_fw"
+    return "$status"
+}
+trap cleanup EXIT
+mkdir -p "$ROOT/work/trunclen_fw" "$ROOT/intermediates/dada2"
+rm -f "$ROOT/{output[0]}" "$ROOT/work/trunclen_fw/trunclenf.txt"
 if [ "{config.illumina_pe_readthrough}" = "true" ]; then
-    echo 0 > work/trunclen_fw/trunclenf.txt
+    echo 0 > "$ROOT/work/trunclen_fw/trunclenf.txt"
 else
-    python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > work/trunclen_fw/trunclenf.txt
+    python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > "$ROOT/work/trunclen_fw/trunclenf.txt"
 fi
-[ -s work/trunclen_fw/trunclenf.txt ] || { echo "ERROR: trunclen output missing/empty" >&2; exit 1; }
-mv work/trunclen_fw/trunclenf.txt {output[0]}
+[ -s "$ROOT/work/trunclen_fw/trunclenf.txt" ] || { echo "ERROR: trunclen output missing/empty" >&2; exit 1; }
+mv "$ROOT/work/trunclen_fw/trunclenf.txt" "$ROOT/{output[0]}"
+[ -s "$ROOT/{output[0]}" ] || { echo "ERROR: published trunclen output missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["dada2"]
 
@@ -467,19 +612,32 @@ memory = "1G"
 [[rules]]
 name = "trunclen_rv"
 description = "Find truncation length for reverse reads (0 under illumina_pe_readthrough)"
-input = ["intermediates/dada2/QC/RV_qual_stats.tsv"]
+input = ["intermediates/dada2/QC/RV_qual_stats.tsv", "scripts/trunclen.py"]
 output = ["intermediates/dada2/trunclenr.txt"]
 shell = '''
 set -euo pipefail
-mkdir -p work/trunclen_rv intermediates/dada2
-rm -f {output[0]} work/trunclen_rv/trunclenr.txt
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -f "$ROOT/{output[0]}"
+    fi
+    rm -rf "$ROOT/work/trunclen_rv"
+    return "$status"
+}
+trap cleanup EXIT
+mkdir -p "$ROOT/work/trunclen_rv" "$ROOT/intermediates/dada2"
+rm -f "$ROOT/{output[0]}" "$ROOT/work/trunclen_rv/trunclenr.txt"
 if [ "{config.illumina_pe_readthrough}" = "true" ]; then
-    echo 0 > work/trunclen_rv/trunclenr.txt
+    echo 0 > "$ROOT/work/trunclen_rv/trunclenr.txt"
 else
-    python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > work/trunclen_rv/trunclenr.txt
+    python3 scripts/trunclen.py {input[0]} {config.trunc_qmin} {config.trunc_rmin} > "$ROOT/work/trunclen_rv/trunclenr.txt"
 fi
-[ -s work/trunclen_rv/trunclenr.txt ] || { echo "ERROR: trunclen output missing/empty" >&2; exit 1; }
-mv work/trunclen_rv/trunclenr.txt {output[0]}
+[ -s "$ROOT/work/trunclen_rv/trunclenr.txt" ] || { echo "ERROR: trunclen output missing/empty" >&2; exit 1; }
+mv "$ROOT/work/trunclen_rv/trunclenr.txt" "$ROOT/{output[0]}"
+[ -s "$ROOT/{output[0]}" ] || { echo "ERROR: published trunclen output missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["dada2"]
 
@@ -505,6 +663,7 @@ input = [
     "intermediates/cutadapt/{sample}.trimmed_2.trim.fastq.gz",
     "intermediates/dada2/trunclenf.txt",
     "intermediates/dada2/trunclenr.txt",
+    "scripts/dada2_filter_and_trim.R",
 ]
 output = [
     "intermediates/dada2/{sample}_1.filt.fastq.gz",
@@ -545,7 +704,7 @@ memory = "3G"
 [[rules]]
 name = "dada2_quality_fw_preprocessed"
 description = "DADA2 plotQualityProfile on forward filtered reads"
-input = []
+input = ["scripts/dada2_quality.R"]
 expand_inputs = [
     { pattern = "intermediates/dada2/{sample}_1.filt.fastq.gz", variables = { sample = "config.samples_list" } },
 ]
@@ -555,7 +714,31 @@ output = [
     "results/dada2/QC/svg/FW_preprocessed_qual_stats.svg",
     "results/dada2/args/FW_preprocessed_plotQualityProfile.args.txt",
 ]
-shell = "Rscript scripts/dada2_quality.R FW_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}"
+shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_quality.R FW_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' "${DATA_INPUTS[@]}"
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_fw_preprocessed did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
+'''
 tags = ["qc", "dada2"]
 
 [rules.environment]
@@ -568,7 +751,7 @@ memory = "3G"
 [[rules]]
 name = "dada2_quality_rv_preprocessed"
 description = "DADA2 plotQualityProfile on reverse filtered reads"
-input = []
+input = ["scripts/dada2_quality.R"]
 expand_inputs = [
     { pattern = "intermediates/dada2/{sample}_2.filt.fastq.gz", variables = { sample = "config.samples_list" } },
 ]
@@ -578,7 +761,31 @@ output = [
     "results/dada2/QC/svg/RV_preprocessed_qual_stats.svg",
     "results/dada2/args/RV_preprocessed_plotQualityProfile.args.txt",
 ]
-shell = "Rscript scripts/dada2_quality.R RV_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}"
+shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_quality.R RV_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' "${DATA_INPUTS[@]}"
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_rv_preprocessed did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
+'''
 tags = ["qc", "dada2"]
 
 [rules.environment]
@@ -595,7 +802,7 @@ memory = "3G"
 [[rules]]
 name = "dada2_err"
 description = "DADA2 learnErrors error models for forward and reverse reads"
-input = []
+input = ["scripts/dada2_learn_errors.R"]
 expand_inputs = [
     { pattern = "intermediates/dada2/{sample}_1.filt.fastq.gz", variables = { sample = "config.samples_list" } },
     { pattern = "intermediates/dada2/{sample}_2.filt.fastq.gz", variables = { sample = "config.samples_list" } },
@@ -612,7 +819,31 @@ output = [
     "results/dada2/QC/{config.run_id}_2.err.convergence.txt",
     "results/dada2/args/learnErrors.args.txt",
 ]
-shell = "Rscript scripts/dada2_learn_errors.R {config.run_id} intermediates/dada2 results/dada2/QC results/dada2/QC/svg results/dada2/args results/dada2/log {config.seed} {threads} {config.quality_type} {input}"
+shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_learn_errors.R {config.run_id} intermediates/dada2 results/dada2/QC results/dada2/QC/svg results/dada2/args results/dada2/log {config.seed} {threads} {config.quality_type} "${DATA_INPUTS[@]}"
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_err did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
+'''
 tags = ["dada2", "denoising"]
 
 [rules.environment]
@@ -637,6 +868,9 @@ description = "DADA2 core denoising: dada, mergePairs, makeSequenceTable"
 input = [
     "intermediates/dada2/{config.run_id}_1.err.rds",
     "intermediates/dada2/{config.run_id}_2.err.rds",
+    "scripts/consensus_merge.R",
+    "scripts/dada2_denoise.R",
+    "scripts/filtered_pairs.R",
 ]
 expand_inputs = [
     { pattern = "intermediates/dada2/{sample}_1.filt.fastq.gz", variables = { sample = "config.samples_list" } },
@@ -655,7 +889,14 @@ retries = 3
 shell = '''
 set -euo pipefail
 rm -f {output[0]} {output[1]} {output[2]} {output[3]} {output[4]} {output[5]} {output[6]}
-Rscript scripts/dada2_denoise.R {config.run_id} intermediates/dada2 results/dada2/log results/dada2/args {input[0]} {input[1]} {config.seed} {config.quality_type} {threads} {config.mergepairs_strategy} {config.sample_inference} {config.mergepairs_consensus_match} {config.mergepairs_consensus_mismatch} {config.mergepairs_consensus_gap} {config.mergepairs_consensus_minoverlap} {config.mergepairs_consensus_maxmismatch} {config.mergepairs_consensus_percentile_cutoff} {input}
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_denoise.R {config.run_id} intermediates/dada2 results/dada2/log results/dada2/args {input[0]} {input[1]} {config.seed} {config.quality_type} {threads} {config.mergepairs_strategy} {config.sample_inference} {config.mergepairs_consensus_match} {config.mergepairs_consensus_mismatch} {config.mergepairs_consensus_gap} {config.mergepairs_consensus_minoverlap} {config.mergepairs_consensus_maxmismatch} {config.mergepairs_consensus_percentile_cutoff} "${DATA_INPUTS[@]}"
 '''
 tags = ["dada2", "denoising"]
 
@@ -673,12 +914,29 @@ time_limit = "48h"
 [[rules]]
 name = "dada2_rmchimera"
 description = "DADA2 removeBimeraDenovo on the sequence table"
-input = ["intermediates/dada2/{config.run_id}.seqtab.rds"]
+input = ["intermediates/dada2/{config.run_id}.seqtab.rds", "scripts/dada2_remove_chimera.R"]
 output = [
     "intermediates/dada2/{config.run_id}.ASVtable.rds",
     "results/dada2/args/removeBimeraDenovo.args.txt",
 ]
-shell = "Rscript scripts/dada2_remove_chimera.R {input[0]} {output[0]} {output[1]} {threads} {config.samples_list}"
+shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+Rscript scripts/dada2_remove_chimera.R {input[0]} {output[0]} {output[1]} {threads} {config.samples_list}
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_rmchimera did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
+'''
 tags = ["dada2"]
 
 [rules.environment]
@@ -701,12 +959,38 @@ input = [
     # post-chimera table: dada2_rmchimera writes .ASVtable.rds; the
     # pre-chimera .seqtab.rds must NOT be used for the nonchim column
     "intermediates/dada2/{config.run_id}.ASVtable.rds",
+    "scripts/dada2_stats_helpers.R",
+    "scripts/dada2_track_stats.R",
 ]
 expand_inputs = [
     { pattern = "intermediates/dada2/{sample}.filter_stats.tsv", variables = { sample = "config.samples_list" } },
 ]
 output = ["results/dada2/{config.run_id}.stats.tsv"]
-shell = "Rscript scripts/dada2_track_stats.R {config.run_id} {output[0]} {input}"
+shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+DATA_INPUTS=()
+for _f in {input}; do
+    case "$_f" in
+        scripts/*|*/scripts/*) continue ;;
+    esac
+    DATA_INPUTS+=("$_f")
+done
+Rscript scripts/dada2_track_stats.R {config.run_id} {output[0]} "${DATA_INPUTS[@]}"
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_stats did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
+'''
 tags = ["dada2", "summary"]
 
 [rules.environment]
@@ -726,6 +1010,7 @@ description = "Combine stats files and generate the ASV table, ASV fasta and RDS
 input = [
     "results/dada2/{config.run_id}.stats.tsv",
     "intermediates/dada2/{config.run_id}.ASVtable.rds",
+    "scripts/dada2_merge.R",
 ]
 output = [
     "results/dada2/DADA2_stats.tsv",
@@ -735,14 +1020,35 @@ output = [
     "results/dada2/DADA2_table.rds",
 ]
 shell = '''
-# merge_runs: upstream DADA2_MERGE globs all *.stats.tsv /
-# *.ASVtable.rds (one set per --run_id) and merges them
-# (unique-rbind stats, mergeSequenceTables for the ASV tables).
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+shopt -s nullglob
 if [ "{config.merge_runs}" = "true" ]; then
-    Rscript scripts/dada2_merge.R "$(ls results/dada2/*.stats.tsv | tr '\n' ' ')" "$(ls intermediates/dada2/*.ASVtable.rds | tr '\n' ' ')" results/dada2
+    stats_files=()
+    for f in results/dada2/*.stats.tsv; do stats_files+=("$f"); done
+    asv_files=()
+    for f in intermediates/dada2/*.ASVtable.rds; do asv_files+=("$f"); done
+    [ "${#stats_files[@]}" -gt 0 ] || { echo "ERROR: merge_runs=true but no results/dada2/*.stats.tsv files matched" >&2; exit 1; }
+    [ "${#asv_files[@]}" -gt 0 ] || { echo "ERROR: merge_runs=true but no intermediates/dada2/*.ASVtable.rds files matched" >&2; exit 1; }
+    Rscript scripts/dada2_merge.R "${stats_files[*]}" "${asv_files[*]}" "$ROOT/results/dada2"
 else
-    Rscript scripts/dada2_merge.R "{input[0]}" "{input[1]}" results/dada2
+    [ -s "{input[0]}" ] || { echo "ERROR: missing or empty stats input: {input[0]}" >&2; exit 1; }
+    [ -s "{input[1]}" ] || { echo "ERROR: missing or empty ASV table input: {input[1]}" >&2; exit 1; }
+    Rscript scripts/dada2_merge.R "{input[0]}" "{input[1]}" "$ROOT/results/dada2"
 fi
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_merge did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
 '''
 tags = ["dada2", "summary"]
 
@@ -765,22 +1071,35 @@ memory = "3G"
 name = "itsx_cutasv"
 description = "Cut ITS region from ASV sequences with ITSx"
 when = "config.cut_its != \"none\" && config.its_extractor == \"itsx\""
-input = ["results/dada2/ASV_seqs.fasta"]
+input = ["results/dada2/ASV_seqs.fasta", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/itsx/ASV_ITS_seqs.fasta",
     "results/itsx/ASV_ITS_seqs.summary.txt",
     "results/itsx/ITSx.args.txt",
 ]
 shell = '''
-mkdir -p results/itsx intermediates/itsx
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.itsx_cutasv.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
 SAVE_REGIONS="none"
 [ "{config.cut_its}" = "its1" ] && SAVE_REGIONS="ITS1"
 [ "{config.cut_its}" = "its2" ] && SAVE_REGIONS="ITS2"
 PARTIAL=""
 [ "{config.its_partial}" != "0" ] && PARTIAL="--partial {config.its_partial}"
-ITSx -i {input[0]} -t all --preserve T --date F --positions F --graphical F --save_regions $SAVE_REGIONS $PARTIAL --cpu {threads} -o results/itsx/ASV_ITS_seqs
-# outfile name mirrors upstream (ASV_ITS_seqs.full.fasta / .ITS1.fasta /
-# .ITS2.fasta, with .full_and_partial when its_partial is set)
+ITSx -i "$(resolve_input_path "{input[0]}")" -t all --preserve T --date F --positions F --graphical F --save_regions $SAVE_REGIONS $PARTIAL --cpu {threads} -o "$SCRATCH/ASV_ITS_seqs"
 if [ "{config.cut_its}" = "full" ]; then OUTF=ASV_ITS_seqs.full.fasta
 elif [ "{config.cut_its}" = "its1" ]; then OUTF=ASV_ITS_seqs.ITS1.fasta
 else OUTF=ASV_ITS_seqs.ITS2.fasta; fi
@@ -788,12 +1107,16 @@ if [ "{config.its_partial}" != "0" ]; then
     if [ "{config.cut_its}" = "full" ]; then OUTF=ASV_ITS_seqs.full_and_partial.fasta
     else OUTF=${OUTF%.fasta}.full_and_partial.fasta; fi
 fi
-if [ ! -s "results/itsx/$OUTF" ]; then
-    echo "ERROR: No ITS regions found by ITSx. You might want to modify --cut_its and/or --its_partial" >&2
-    exit 1
-fi
-cp "results/itsx/$OUTF" {output[0]}
-echo -e "ITSx\t-t all --preserve T --date F --positions F --graphical F --save_regions $SAVE_REGIONS $PARTIAL" > {output[2]}
+[ -s "$SCRATCH/$OUTF" ] || { echo "ERROR: No ITS regions found by ITSx (expected $OUTF). You might want to modify --cut_its and/or --its_partial" >&2; exit 1; }
+[ -s "$SCRATCH/ASV_ITS_seqs.summary.txt" ] || { echo "ERROR: ITSx did not write ASV_ITS_seqs.summary.txt" >&2; exit 1; }
+cp "$SCRATCH/$OUTF" "$ROOT/{output[0]}.tmp.$$"
+mv -f "$ROOT/{output[0]}.tmp.$$" "$ROOT/{output[0]}"
+cp "$SCRATCH/ASV_ITS_seqs.summary.txt" "$ROOT/{output[1]}.tmp.$$"
+mv -f "$ROOT/{output[1]}.tmp.$$" "$ROOT/{output[1]}"
+printf 'ITSx\t-t all --preserve T --date F --positions F --graphical F --save_regions %s %s\n' "$SAVE_REGIONS" "$PARTIAL" > "$ROOT/{output[2]}.tmp.$$"
+mv -f "$ROOT/{output[2]}.tmp.$$" "$ROOT/{output[2]}"
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: itsx_cutasv did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
 '''
 
 [rules.environment]
@@ -814,62 +1137,60 @@ memory = "6G"
 name = "itsxrust_cutasv"
 description = "Cut ITS region from ASV sequences with ITSxRust"
 when = "config.cut_its != \"none\" && config.its_extractor == \"itsxrust\""
-input = ["results/dada2/ASV_seqs.fasta"]
+input = ["results/dada2/ASV_seqs.fasta", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/itsx/ASV_ITS_seqs.fasta",
     "results/itsx/ASV_ITS_seqs.summary.txt",
     "results/itsx/ITSxRust.args.txt",
 ]
 shell = '''
-mkdir -p results/itsx intermediates/itsx work
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.itsxrust_cutasv.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
 HMM_PATH="${CONDA_PREFIX:-/usr/local}/share/itsxrust/hmm/F.hmm"
-# Run ITSxRust with --region all so we always get full + ITS1 + ITS2
-# outputs (mirrors ITSx behavior which always writes all region files)
-itsxrust extract --input {input[0]} --hmm "$HMM_PATH" --hmmer-cpu {threads} --output work/itsx_rust_out --region all --output-format fasta --qc-json work/itsxrust_qc.json
-# ITSxRust --output is a file prefix, so the region files land at
-# work/itsx_rust_out.{its1,its2,full}.fasta. Rename ITS1/ITS2 to ITSx
-# naming (uppercase) when copying into results/itsx/.
-if [ -f work/itsx_rust_out.its1.fasta ]; then cp work/itsx_rust_out.its1.fasta results/itsx/ASV_ITS_seqs.ITS1.fasta; fi
-if [ -f work/itsx_rust_out.its2.fasta ]; then cp work/itsx_rust_out.its2.fasta results/itsx/ASV_ITS_seqs.ITS2.fasta; fi
-if [ -f work/itsx_rust_out.full.fasta ]; then cp work/itsx_rust_out.full.fasta results/itsx/ASV_ITS_seqs.full.fasta; fi
-# Handle partial naming: if its_partial is used, the workflow expects
-# filenames like ASV_ITS_seqs.full_and_partial.fasta
-if [ "{config.its_partial}" != "0" ]; then
-    if [ -f results/itsx/ASV_ITS_seqs.full.fasta ]; then cp results/itsx/ASV_ITS_seqs.full.fasta results/itsx/ASV_ITS_seqs.full_and_partial.fasta; fi
-    if [ -f results/itsx/ASV_ITS_seqs.ITS1.fasta ]; then cp results/itsx/ASV_ITS_seqs.ITS1.fasta results/itsx/ASV_ITS_seqs.ITS1.full_and_partial.fasta; fi
-    if [ -f results/itsx/ASV_ITS_seqs.ITS2.fasta ]; then cp results/itsx/ASV_ITS_seqs.ITS2.fasta results/itsx/ASV_ITS_seqs.ITS2.full_and_partial.fasta; fi
-fi
-# Strip ITSxRust coordinate annotations from FASTA headers (for now)
-# e.g. ">seq1|full:47-433" becomes ">seq1"
-for f in results/itsx/ASV_ITS_seqs.*.fasta; do
-    [ -f "$f" ] && sed -i 's/|[a-z]*[0-9]*:[0-9]*-[0-9]*//' "$f"
-done
-# Select the requested region into the canonical intermediate path
-if [ "{config.cut_its}" = "full" ]; then OUTF=ASV_ITS_seqs.full.fasta
-elif [ "{config.cut_its}" = "its1" ]; then OUTF=ASV_ITS_seqs.ITS1.fasta
-else OUTF=ASV_ITS_seqs.ITS2.fasta; fi
-if [ "{config.its_partial}" != "0" ]; then
-    if [ "{config.cut_its}" = "full" ]; then OUTF=ASV_ITS_seqs.full_and_partial.fasta
-    else OUTF=${OUTF%.fasta}.full_and_partial.fasta; fi
-fi
-if [ ! -s "results/itsx/$OUTF" ]; then
-    echo "ERROR: No ITS regions found by ITSxRust. You might want to modify --cut_its, --its_partial, or --its_extractor options" >&2
-    exit 1
-fi
-cp "results/itsx/$OUTF" {output[0]}
-# Generate ITSx-compatible summary from ITSxRust QC JSON
-if [ -f work/itsxrust_qc.json ]; then
-    total=$(grep -o '"total_reads":[0-9]*' work/itsxrust_qc.json | grep -o '[0-9]*')
-    kept=$(grep -o '"kept":[0-9]*' work/itsxrust_qc.json | grep -o '[0-9]*')
-    skipped=$(grep -o '"skipped":[0-9]*' work/itsxrust_qc.json | grep -o '[0-9]*')
-    echo "ITSxRust extraction summary" > {output[1]}
-    echo "Number of sequences in input file: ${total:-0}" >> {output[1]}
-    echo "Sequences detected as ITS by ITSx: ${kept:-0}" >> {output[1]}
-    echo "Number of sequences skipped: ${skipped:-0}" >> {output[1]}
+itsxrust extract --input "$(resolve_input_path "{input[0]}")" --hmm "$HMM_PATH" --hmmer-cpu {threads} --output "$SCRATCH/itsx_rust_out" --region all --output-format fasta --qc-json "$SCRATCH/itsxrust_qc.json"
+case "{config.cut_its}" in
+    full) REG="full" ;;
+    its1) REG="its1" ;;
+    its2) REG="its2" ;;
+    *) echo "ERROR: unsupported cut_its value for ITSxRust: {config.cut_its}" >&2; exit 1 ;;
+esac
+[ -s "$SCRATCH/itsx_rust_out.$REG.fasta" ] || { echo "ERROR: itsxrust produced no $REG region fasta" >&2; exit 1; }
+sed 's/|[a-z]*[0-9]*:[0-9]*-[0-9]*//' "$SCRATCH/itsx_rust_out.$REG.fasta" > "$SCRATCH/selected.fasta"
+[ -s "$SCRATCH/selected.fasta" ] || { echo "ERROR: selected ITS region fasta is empty" >&2; exit 1; }
+cp "$SCRATCH/selected.fasta" "$ROOT/{output[0]}.tmp.$$"
+mv -f "$ROOT/{output[0]}.tmp.$$" "$ROOT/{output[0]}"
+if [ -s "$SCRATCH/itsxrust_qc.json" ]; then
+    total=$(grep -o '"total_reads":[0-9]*' "$SCRATCH/itsxrust_qc.json" | grep -o '[0-9]*' || true)
+    kept=$(grep -o '"kept":[0-9]*' "$SCRATCH/itsxrust_qc.json" | grep -o '[0-9]*' || true)
+    skipped=$(grep -o '"skipped":[0-9]*' "$SCRATCH/itsxrust_qc.json" | grep -o '[0-9]*' || true)
+    {
+        echo "ITSxRust extraction summary"
+        echo "Number of sequences in input file: ${total:-0}"
+        echo "Sequences detected as ITS by ITSx: ${kept:-0}"
+        echo "Number of sequences skipped: ${skipped:-0}"
+    } > "$ROOT/{output[1]}.tmp.$$"
 else
-    echo "ITSxRust: QC JSON not available" > {output[1]}
+    echo "ITSxRust: QC JSON not available" > "$ROOT/{output[1]}.tmp.$$"
 fi
-echo -e "ITSxRust\t" > {output[2]}
+mv -f "$ROOT/{output[1]}.tmp.$$" "$ROOT/{output[1]}"
+printf 'ITSxRust\t\n' > "$ROOT/{output[2]}.tmp.$$"
+mv -f "$ROOT/{output[2]}.tmp.$$" "$ROOT/{output[2]}"
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: itsxrust_cutasv did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
 '''
 
 [rules.environment]
@@ -890,7 +1211,7 @@ memory = "6G"
 name = "filter_len_itsx"
 description = "Length-filter ITS-cut ASV sequences (50 bp minimum) and table"
 when = "config.cut_its != \"none\""
-input = ["intermediates/itsx/ASV_ITS_seqs.fasta", "results/dada2/ASV_table.tsv"]
+input = ["intermediates/itsx/ASV_ITS_seqs.fasta", "results/dada2/ASV_table.tsv", "scripts/resolve_input_path.sh", "scripts/filter_len.R"]
 output = [
     "intermediates/dada2/ASV_ITS_seqs.len.fasta",
     "intermediates/dada2/ASV_table.len.tsv",
@@ -901,6 +1222,7 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 mkdir -p "$ROOT/intermediates/dada2" "$ROOT/results/itsx"
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/oxo-filter_len_itsx.XXXXXX")
 PUBLISH_OK=0
@@ -914,8 +1236,8 @@ cleanup() {
 }
 trap cleanup EXIT
 rm -f "$ROOT/{output[0]}" "$ROOT/{output[1]}" "$ROOT/{output[2]}" "$ROOT/{output[3]}" "$ROOT/{output[4]}"
-cp "$ROOT/{input[0]}" "$SCRATCH/ASV_ITS_seqs.fasta"
-cp "$ROOT/{input[1]}" "$SCRATCH/ASV_table.tsv"
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV_ITS_seqs.fasta"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/ASV_table.tsv"
 (
     cd "$SCRATCH"
     Rscript "$ROOT/scripts/filter_len.R" ASV_ITS_seqs.fasta ASV_table.tsv
@@ -946,9 +1268,26 @@ memory = "3G"
 [[rules]]
 name = "merge_stats"
 description = "Merge cutadapt and DADA2 statistics into overall_summary.tsv"
-input = ["results/cutadapt/cutadapt_summary.tsv", "results/dada2/DADA2_stats.tsv"]
+input = ["results/cutadapt/cutadapt_summary.tsv", "results/dada2/DADA2_stats.tsv", "scripts/merge_stats.R"]
 output = ["results/overall_summary.tsv"]
-shell = "Rscript scripts/merge_stats.R {input[0]} {input[1]} {output[0]}"
+shell = '''
+set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+Rscript scripts/merge_stats.R {input[0]} {input[1]} {output[0]}
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: merge_stats did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
+'''
 tags = ["summary"]
 
 [rules.environment]
@@ -966,7 +1305,7 @@ memory = "1G"
 name = "download_taxonomy_db"
 description = "Download the SBDI-GTDB reference database files (assignTaxonomy + addSpecies)"
 when = "!config.skip_taxonomy && !config.skip_dada_taxonomy"
-input = []
+input = ["scripts/download_verified_gz.sh"]
 output = [
     "intermediates/dada2/db/64711203.fna.gz",
     "intermediates/dada2/db/64711218.fna.gz",
@@ -1005,7 +1344,7 @@ memory = "1G"
 name = "format_taxonomy"
 description = "Reformat SBDI-GTDB reference database files for DADA2"
 when = "!config.skip_taxonomy && !config.skip_dada_taxonomy"
-input = ["intermediates/dada2/db/64711203.fna.gz", "intermediates/dada2/db/64711218.fna.gz"]
+input = ["intermediates/dada2/db/64711203.fna.gz", "intermediates/dada2/db/64711218.fna.gz", "scripts/resolve_input_path.sh", "scripts/taxref_reformat_sbdi-gtdb.sh"]
 output = [
     "intermediates/dada2/assignTaxonomy.fna",
     "intermediates/dada2/addSpecies.fna",
@@ -1014,6 +1353,7 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 mkdir -p "$ROOT/intermediates/dada2" "$ROOT/results/dada2"
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/oxo-format_taxonomy.XXXXXX")
 PUBLISH_OK=0
@@ -1027,7 +1367,7 @@ cleanup() {
 }
 trap cleanup EXIT
 rm -f "$ROOT/{output[0]}" "$ROOT/{output[1]}" "$ROOT/{output[2]}"
-cp "$ROOT/{input[0]}" "$ROOT/{input[1]}" "$SCRATCH/"
+cp "$(resolve_input_path "{input[0]}")" "$(resolve_input_path "{input[1]}")" "$SCRATCH/"
 (
     cd "$SCRATCH"
     sh "$ROOT/scripts/taxref_reformat_sbdi-gtdb.sh"
@@ -1078,6 +1418,9 @@ input = [
     "results/dada2/ASV_seqs.fasta",
     "intermediates/dada2/assignTaxonomy.fna",
     "intermediates/dada2/addSpecies.fna",
+    "scripts/dada2_add_species.R",
+    "scripts/dada2_assign_taxonomy.R",
+    "scripts/run_chunked_taxonomy.sh",
 ]
 output = [
     "results/dada2/ASV_tax.sbdi-gtdb_R11-RS232-1.tsv",
@@ -1087,11 +1430,24 @@ output = [
 ]
 shell = '''
 set -euo pipefail
+ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f"; done
+    fi
+    rm -rf "$ROOT/work/dada2_taxonomy"
+    return "$status"
+}
+trap cleanup EXIT
 rm -f {output[0]} {output[1]} {output[2]} {output[3]}
 bash scripts/run_chunked_taxonomy.sh {input[0]} ASV_seqs work/dada2_taxonomy .ASV_tax.sbdi-gtdb_R11-RS232-1 {input[1]} {input[2]} "{config.dada_assign_taxlevels}" {config.seed} {threads} {config.dada_min_boot} {config.dada_taxonomy_rc} {config.dada_addspecies_allowmultiple} {config.dada_assign_chunksize} {output[0]} {output[1]}
 mkdir -p results/dada2/args
 printf 'assignTaxonomy\\tminBoot = {config.dada_min_boot},tryRC = {config.dada_taxonomy_rc}\\ntaxlevels\\tc("{config.dada_assign_taxlevels}")\\nseed\\t{config.seed}\\n' > {output[2]}
 printf 'addSpecies\\tn = 1e5,tryRC = {config.dada_taxonomy_rc}\\ntaxlevels\\tc("{config.dada_assign_taxlevels}")\\nseed\\t{config.seed}\\n' > {output[3]}
+for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_taxonomy did not produce non-empty $f" >&2; exit 1; }; done
+PUBLISH_OK=1
 '''
 tags = ["dada2", "taxonomy"]
 
@@ -1124,6 +1480,10 @@ input = [
     "results/dada2/ASV_seqs.fasta",
     "intermediates/dada2/assignTaxonomy.fna",
     "intermediates/dada2/addSpecies.fna",
+    "scripts/add_full_sequence_to_taxfile.R",
+    "scripts/dada2_add_species.R",
+    "scripts/dada2_assign_taxonomy.R",
+    "scripts/run_chunked_taxonomy.sh",
 ]
 output = [
     "results/dada2/ASV_tax.sbdi-gtdb_R11-RS232-1.tsv",
@@ -1140,6 +1500,7 @@ cleanup() {
     if [ "${PUBLISH_OK:-0}" != "1" ]; then
         rm -f "$ROOT/{output[0]}" "$ROOT/{output[1]}" "$ROOT/{output[2]}" "$ROOT/{output[3]}"
     fi
+    rm -rf "$ROOT/work/dada2_taxonomy_its"
     return "$status"
 }
 trap cleanup EXIT
@@ -1352,7 +1713,7 @@ memory = "3G"
 name = "qiime2_intax"
 description = "Import DADA2 taxonomy into QIIME2 FeatureData[Taxonomy]"
 when = "!config.skip_qiime && !config.skip_taxonomy && !config.skip_dada_taxonomy && config.run_qiime2 && config.qiime_ref_taxonomy == \"\" && config.qiime_classifier == \"\" && (config.pplace_tree == \"\" || config.pplace_taxonomy == \"\") && config.sidle_ref_tax_custom == \"\""
-input = ["results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv"]
+input = ["results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv", "scripts/parse_dada2_taxonomy.r", "scripts/rank_columns.R"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
 set -euo pipefail
@@ -1397,7 +1758,7 @@ memory = "3G"
 name = "qiime2_intax_pplace"
 description = "Import phylogenetic-placement taxonomy into QIIME2 FeatureData[Taxonomy]"
 when = "config.pplace_tree != \"\" && config.pplace_taxonomy != \"\" && config.run_qiime2 && !config.skip_qiime && !config.skip_taxonomy && config.sidle_ref_tax_custom == \"\""
-input = ["results/pplace/{config.pplace_name}.taxonomy.tsv"]
+input = ["results/pplace/{config.pplace_name}.taxonomy.tsv", "scripts/parse_dada2_taxonomy.r", "scripts/rank_columns.R"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
 set -euo pipefail
@@ -1436,7 +1797,7 @@ memory = "3G"
 name = "qiime2_intax_sintax"
 description = "Import SINTAX taxonomy into QIIME2 FeatureData[Taxonomy]"
 when = "config.sintax_ref_tax_custom != \"\" && config.run_qiime2 && !config.skip_qiime && !config.skip_taxonomy && (config.pplace_tree == \"\" || config.pplace_taxonomy == \"\") && config.skip_dada_taxonomy && config.sidle_ref_tax_custom == \"\""
-input = ["results/sintax/ASV_tax.sintax_format.tsv"]
+input = ["results/sintax/ASV_tax.sintax_format.tsv", "scripts/parse_dada2_taxonomy.r", "scripts/rank_columns.R"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
 set -euo pipefail
@@ -1517,7 +1878,7 @@ memory = "3G"
 name = "qiime2_intax_vsearch_lca"
 description = "Import VSEARCH LCA taxonomy into QIIME2 FeatureData[Taxonomy]"
 when = "config.vsearch_lca_ref_tax_custom != \"\" && config.run_qiime2 && !config.skip_qiime && !config.skip_taxonomy && (config.pplace_tree == \"\" || config.pplace_taxonomy == \"\") && config.skip_dada_taxonomy && config.sintax_ref_tax_custom == \"\" && config.kraken2_ref_tax_custom == \"\" && config.qiime_ref_taxonomy == \"\" && config.qiime_classifier == \"\" && config.sidle_ref_tax_custom == \"\""
-input = ["results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv"]
+input = ["results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv", "scripts/parse_dada2_taxonomy.r", "scripts/rank_columns.R"]
 output = ["intermediates/qiime2/taxonomy.qza"]
 shell = '''
 set -euo pipefail
@@ -1619,7 +1980,7 @@ memory = "3G"
 name = "qiime2_metadata_categories"
 description = "Select metadata categories for QIIME2 diversity and ANCOM"
 when = "!config.skip_qiime && config.run_qiime2 && !config.skip_qiime_downstream && (config.ancom || config.ancombc || config.ancombc2 || !config.skip_diversity_indices)"
-input = ["{config.metadata_file}"]
+input = ["{config.metadata_file}", "scripts/metadata_all.r", "scripts/metadata_pairwise.r"]
 output = [
     "intermediates/qiime2/categories_all.txt",
     "intermediates/qiime2/categories_pairwise.txt",
@@ -1757,6 +2118,7 @@ input = [
     "intermediates/qiime2/table.qza",
     "intermediates/qiime2/rooted-tree.qza",
     "results/overall_summary.tsv",
+    "scripts/count_table_minmax_reads.py",
 ]
 output = [
     "results/qiime2/alpha-rarefaction/index.html",
@@ -1816,6 +2178,7 @@ input = [
     "intermediates/qiime2/table.qza",
     "intermediates/qiime2/rooted-tree.qza",
     "results/overall_summary.tsv",
+    "scripts/count_table_minmax_reads.py",
 ]
 output = [
     "intermediates/qiime2/diversity_core/bray_curtis_distance_matrix.qza",
@@ -1958,6 +2321,7 @@ input = [
     "intermediates/qiime2/diversity_core/unweighted_unifrac_distance_matrix.qza",
     "intermediates/qiime2/diversity_core/weighted_unifrac_distance_matrix.qza",
     "intermediates/qiime2/categories_pairwise.txt",
+    "scripts/emit_empty_category_outputs.sh",
 ]
 output = [
     "results/qiime2/diversity/beta_diversity/bray_curtis_distance_matrix-group/index.html",
@@ -2308,6 +2672,7 @@ input = [
     "intermediates/qiime2/table.qza",
     "intermediates/qiime2/taxonomy.qza",
     "intermediates/qiime2/categories_all.txt",
+    "scripts/emit_empty_category_outputs.sh",
 ]
 output = [
     "results/qiime2/ancom/Category-group-ASV/index.html",
@@ -2397,6 +2762,7 @@ input = [
     "intermediates/qiime2/table.qza",
     "intermediates/qiime2/taxonomy.qza",
     "intermediates/qiime2/categories_all.txt",
+    "scripts/emit_empty_category_outputs.sh",
 ]
 output = [
     "results/qiime2/ancombc/differentials/Category-group-ASV/index.html",
@@ -2503,6 +2869,8 @@ input = [
     "intermediates/qiime2/table.qza",
     "intermediates/qiime2/taxonomy.qza",
     "intermediates/qiime2/categories_all.txt",
+    "scripts/emit_empty_category_outputs.sh",
+    "scripts/ancombc_volcanoplot.r",
 ]
 output = [
     "results/qiime2/ancombc2/Category-group-ASV/differentials/index.html",
@@ -2612,11 +2980,12 @@ time_limit = "24h"
 name = "qiime2_preptax"
 description = "Train or stage a QIIME2 Naive-Bayes classifier"
 when = "!config.skip_qiime && config.run_qiime2 && !config.skip_taxonomy && (config.qiime_ref_taxonomy != \"\" || config.qiime_classifier != \"\")"
-input = []
+input = ["scripts/resolve_input_path.sh", "scripts/taxref_reformat_qiime_silva138.sh"]
 output = ["intermediates/qiime2/classifier.qza"]
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 PUBLISH_OK=0
 cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
 trap cleanup_outputs EXIT
@@ -2626,9 +2995,10 @@ export MPLCONFIGDIR="$ROOT/work/qiime2_preptax/mplconfigdir"
 export NUMBA_CACHE_DIR="$ROOT/work/qiime2_preptax/numbacache"
 mkdir -p work/qiime2_preptax/xdgconfig work/qiime2_preptax/mplconfigdir work/qiime2_preptax/numbacache intermediates/qiime2
 for f in {output}; do rm -rf "$ROOT/$f"; done
-if [ -n "{config.qiime_classifier}" ]; then
-    [ -f "{config.qiime_classifier}" ] || { echo "ERROR: qiime_classifier file not found: {config.qiime_classifier}" >&2; exit 1; }
-    cp "{config.qiime_classifier}" work/qiime2_preptax/classifier.qza
+CLF="$(resolve_input_path "{config.qiime_classifier}")"
+if [ -n "$CLF" ]; then
+    [ -f "$CLF" ] || { echo "ERROR: qiime_classifier file not found: $CLF" >&2; exit 1; }
+    cp "$CLF" work/qiime2_preptax/classifier.qza
     [ -s work/qiime2_preptax/classifier.qza ] || { echo "ERROR: staged qiime_classifier is empty" >&2; exit 1; }
     mv work/qiime2_preptax/classifier.qza {output[0]}
     PUBLISH_OK=1
@@ -2811,6 +3181,7 @@ when = "config.picrust"
 input = [
     "results/dada2/ASV_seqs.fasta",
     "results/dada2/ASV_table.tsv",
+    "scripts/resolve_input_path.sh",
 ]
 output = [
     "results/picrust/EC_pred_metagenome_unstrat_descrip.tsv",
@@ -2820,17 +3191,46 @@ output = [
     "results/picrust/picrust_message.txt",
 ]
 shell = '''
-mkdir -p work/picrust results/picrust
-cp {input[0]} work/picrust/ASV_seqs.fasta
-cp {input[1]} work/picrust/ASV_table.tsv
-cd work/picrust
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.picrust.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV_seqs.fasta"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/ASV_table.tsv"
+[ -s "$SCRATCH/ASV_seqs.fasta" ] && [ -s "$SCRATCH/ASV_table.tsv" ] || { echo "ERROR: picrust inputs missing/empty" >&2; exit 1; }
+cd "$SCRATCH"
 picrust2_pipeline.py -t epa-ng --remove_intermediate -s ASV_seqs.fasta -i ASV_table.tsv -o all_output -p {threads} --in_traits EC,KO --verbose
 add_descriptions.py -i all_output/EC_metagenome_out/pred_metagenome_unstrat.tsv.gz -m EC -o EC_pred_metagenome_unstrat_descrip.tsv
 add_descriptions.py -i all_output/KO_metagenome_out/pred_metagenome_unstrat.tsv.gz -m KO -o KO_pred_metagenome_unstrat_descrip.tsv
 add_descriptions.py -i all_output/pathways_out/path_abun_unstrat.tsv.gz -m METACYC -o METACYC_path_abun_unstrat_descrip.tsv
-echo "This Picrust2 analysis is based on unfiltered reads from DADA2" > picrust_message.txt
-echo -e "picrust\\t-t epa-ng --remove_intermediate" > picrust.args.txt
-cp EC_pred_metagenome_unstrat_descrip.tsv KO_pred_metagenome_unstrat_descrip.tsv METACYC_path_abun_unstrat_descrip.tsv picrust.args.txt picrust_message.txt "$OLDPWD/results/picrust/"
+printf 'This Picrust2 analysis is based on unfiltered reads from DADA2\n' > picrust_message.txt
+printf 'picrust\t-t epa-ng --remove_intermediate\n' > picrust.args.txt
+publish EC_pred_metagenome_unstrat_descrip.tsv "$ROOT/{output[0]}"
+publish KO_pred_metagenome_unstrat_descrip.tsv "$ROOT/{output[1]}"
+publish METACYC_path_abun_unstrat_descrip.tsv "$ROOT/{output[2]}"
+publish picrust.args.txt "$ROOT/{output[3]}"
+publish picrust_message.txt "$ROOT/{output[4]}"
+PUBLISH_OK=1
 '''
 tags = ["functional-prediction"]
 
@@ -2849,6 +3249,8 @@ input = [
     "results/dada2/ASV_table.tsv",
     "results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/sbdiexport.R",
 ]
 output = [
     "results/SBDI/event.tsv",
@@ -2857,13 +3259,41 @@ output = [
     "results/SBDI/asv-table.tsv",
 ]
 shell = '''
-mkdir -p work/sbdiexport results/SBDI
-cp {input[0]} work/sbdiexport/ASV_table.tsv
-cp {input[1]} work/sbdiexport/ASV_tax_species.tsv
-cp {input[2]} work/sbdiexport/metadata.tsv
-cd work/sbdiexport
-Rscript ../../scripts/sbdiexport.R paired "{config.primer_fwd}" "{config.primer_rev}" ASV_table.tsv ASV_tax_species.tsv metadata.tsv
-cp event.tsv dna.tsv emof.tsv asv-table.tsv "$OLDPWD/results/SBDI/"
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.sbdiexport.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV_table.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/ASV_tax_species.tsv"
+cp "$(resolve_input_path "{input[2]}")" "$SCRATCH/metadata.tsv"
+for f in ASV_table.tsv ASV_tax_species.tsv metadata.tsv; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: sbdiexport input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
+Rscript "$ROOT/scripts/sbdiexport.R" paired "{config.primer_fwd}" "{config.primer_rev}" ASV_table.tsv ASV_tax_species.tsv metadata.tsv
+publish event.tsv "$ROOT/{output[0]}"
+publish dna.tsv "$ROOT/{output[1]}"
+publish emof.tsv "$ROOT/{output[2]}"
+publish asv-table.tsv "$ROOT/{output[3]}"
+PUBLISH_OK=1
 '''
 tags = ["export"]
 
@@ -2880,16 +3310,43 @@ description = "SBDI annotation.tsv re-annotating the exported ASV taxonomy"
 when = "config.sbdiexport && !config.skip_taxonomy && !config.skip_dada_taxonomy"
 input = [
     "results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv",
+    "scripts/resolve_input_path.sh",
+    "scripts/sbdiexportreannotate.R",
 ]
 output = [
     "results/SBDI/annotation.tsv",
 ]
 shell = '''
-mkdir -p work/sbdiexportreannotate results/SBDI
-cp {input[0]} work/sbdiexportreannotate/ASV_tax_species.tsv
-cd work/sbdiexportreannotate
-Rscript ../../scripts/sbdiexportreannotate.R "{config.dada_ref_taxonomy_dbversion}" ASV_tax_species.tsv dada2 "v3.1.0" "{config.cut_its}"
-cp annotation.tsv "$OLDPWD/results/SBDI/annotation.tsv"
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.sbdiexportreannotate.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV_tax_species.tsv"
+[ -s "$SCRATCH/ASV_tax_species.tsv" ] || { echo "ERROR: sbdiexportreannotate input missing/empty" >&2; exit 1; }
+cd "$SCRATCH"
+Rscript "$ROOT/scripts/sbdiexportreannotate.R" "{config.dada_ref_taxonomy_dbversion}" ASV_tax_species.tsv dada2 "v3.1.0" "{config.cut_its}"
+publish annotation.tsv "$ROOT/{output[0]}"
+PUBLISH_OK=1
 '''
 tags = ["export"]
 
@@ -2908,18 +3365,46 @@ input = [
     "results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/phyloseq.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/phyloseq/dada2_phyloseq.rds",
 ]
 shell = '''
-mkdir -p work/phyloseq results/phyloseq
-cp {input[0]} work/phyloseq/ASV_tax_species.tsv
-cp {input[1]} work/phyloseq/ASV_table.tsv
-cp {input[2]} work/phyloseq/metadata.tsv
-cd work/phyloseq
-Rscript ../../scripts/phyloseq.R dada2 ASV_tax_species.tsv ASV_table.tsv metadata.tsv none.tree
-cp dada2_phyloseq.rds "$OLDPWD/results/phyloseq/dada2_phyloseq.rds"
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.phyloseq.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV_tax_species.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/ASV_table.tsv"
+cp "$(resolve_input_path "{input[2]}")" "$SCRATCH/metadata.tsv"
+for f in ASV_tax_species.tsv ASV_table.tsv metadata.tsv; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: phyloseq input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
+Rscript "$ROOT/scripts/phyloseq.R" dada2 ASV_tax_species.tsv ASV_table.tsv metadata.tsv none.tree
+publish dada2_phyloseq.rds "$ROOT/{output[0]}"
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 
@@ -2945,19 +3430,47 @@ input = [
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
     "intermediates/pplace/grafted.newick",
+    "scripts/resolve_input_path.sh",
+    "scripts/phyloseq.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/phyloseq/pplace_phyloseq.rds",
 ]
 shell = '''
-mkdir -p work/phyloseq_pplace results/phyloseq
-cp {input[0]} work/phyloseq_pplace/taxonomy.tsv
-cp {input[1]} work/phyloseq_pplace/ASV_table.tsv
-cp {input[2]} work/phyloseq_pplace/metadata.tsv
-cp {input[3]} work/phyloseq_pplace/grafted.newick
-cd work/phyloseq_pplace
-Rscript ../../scripts/phyloseq.R pplace taxonomy.tsv ASV_table.tsv metadata.tsv grafted.newick
-cp pplace_phyloseq.rds "$OLDPWD/results/phyloseq/pplace_phyloseq.rds"
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.phyloseq_pplace.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/taxonomy.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/ASV_table.tsv"
+cp "$(resolve_input_path "{input[2]}")" "$SCRATCH/metadata.tsv"
+cp "$(resolve_input_path "{input[3]}")" "$SCRATCH/grafted.newick"
+for f in taxonomy.tsv ASV_table.tsv metadata.tsv grafted.newick; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: phyloseq_pplace input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
+Rscript "$ROOT/scripts/phyloseq.R" pplace taxonomy.tsv ASV_table.tsv metadata.tsv grafted.newick
+publish pplace_phyloseq.rds "$ROOT/{output[0]}"
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 
@@ -2976,6 +3489,9 @@ input = [
     "results/kraken2/ASV_tax.kraken2.into-qiime2.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/phyloseq.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/phyloseq/kraken2_phyloseq.rds",
@@ -2983,6 +3499,7 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 rm -rf "$ROOT/work/phyloseq_kraken2"
 mkdir -p "$ROOT/work/phyloseq_kraken2" "$ROOT/results/phyloseq"
 rm -f "$ROOT/results/phyloseq/kraken2_phyloseq.rds"
@@ -2993,9 +3510,9 @@ cleanup() {
     return "$status"
 }
 trap cleanup EXIT
-cp "$ROOT/{input[0]}" "$ROOT/work/phyloseq_kraken2/taxonomy.tsv"
-cp "$ROOT/{input[1]}" "$ROOT/work/phyloseq_kraken2/ASV_table.tsv"
-cp "$ROOT/{input[2]}" "$ROOT/work/phyloseq_kraken2/metadata.tsv"
+cp "$(resolve_input_path "{input[0]}")" "$ROOT/work/phyloseq_kraken2/taxonomy.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$ROOT/work/phyloseq_kraken2/ASV_table.tsv"
+cp "$(resolve_input_path "{input[2]}")" "$ROOT/work/phyloseq_kraken2/metadata.tsv"
 cd "$ROOT/work/phyloseq_kraken2"
 if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
     cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
@@ -3026,6 +3543,9 @@ input = [
     "results/sintax/ASV_tax.sintax_format.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/phyloseq.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/phyloseq/sintax_phyloseq.rds",
@@ -3033,6 +3553,7 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 rm -rf "$ROOT/work/phyloseq_sintax"
 mkdir -p "$ROOT/work/phyloseq_sintax" "$ROOT/results/phyloseq"
 rm -f "$ROOT/results/phyloseq/sintax_phyloseq.rds"
@@ -3043,9 +3564,9 @@ cleanup() {
     return "$status"
 }
 trap cleanup EXIT
-cp "$ROOT/{input[0]}" "$ROOT/work/phyloseq_sintax/taxonomy.tsv"
-cp "$ROOT/{input[1]}" "$ROOT/work/phyloseq_sintax/ASV_table.tsv"
-cp "$ROOT/{input[2]}" "$ROOT/work/phyloseq_sintax/metadata.tsv"
+cp "$(resolve_input_path "{input[0]}")" "$ROOT/work/phyloseq_sintax/taxonomy.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$ROOT/work/phyloseq_sintax/ASV_table.tsv"
+cp "$(resolve_input_path "{input[2]}")" "$ROOT/work/phyloseq_sintax/metadata.tsv"
 cd "$ROOT/work/phyloseq_sintax"
 if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
     cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
@@ -3076,6 +3597,9 @@ input = [
     "results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/phyloseq.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/phyloseq/vsearch_lca_phyloseq.rds",
@@ -3083,6 +3607,7 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 rm -rf "$ROOT/work/phyloseq_vsearch_lca"
 mkdir -p "$ROOT/work/phyloseq_vsearch_lca" "$ROOT/results/phyloseq"
 rm -f "$ROOT/results/phyloseq/vsearch_lca_phyloseq.rds"
@@ -3093,9 +3618,9 @@ cleanup() {
     return "$status"
 }
 trap cleanup EXIT
-cp "$ROOT/{input[0]}" "$ROOT/work/phyloseq_vsearch_lca/taxonomy.tsv"
-cp "$ROOT/{input[1]}" "$ROOT/work/phyloseq_vsearch_lca/ASV_table.tsv"
-cp "$ROOT/{input[2]}" "$ROOT/work/phyloseq_vsearch_lca/metadata.tsv"
+cp "$(resolve_input_path "{input[0]}")" "$ROOT/work/phyloseq_vsearch_lca/taxonomy.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$ROOT/work/phyloseq_vsearch_lca/ASV_table.tsv"
+cp "$(resolve_input_path "{input[2]}")" "$ROOT/work/phyloseq_vsearch_lca/metadata.tsv"
 cd "$ROOT/work/phyloseq_vsearch_lca"
 if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
     cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
@@ -3126,18 +3651,46 @@ input = [
     "results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/treesummarizedexperiment.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/treesummarizedexperiment/dada2_TreeSummarizedExperiment.rds",
 ]
 shell = '''
-mkdir -p work/treesummarizedexperiment results/treesummarizedexperiment
-cp {input[0]} work/treesummarizedexperiment/ASV_tax_species.tsv
-cp {input[1]} work/treesummarizedexperiment/ASV_table.tsv
-cp {input[2]} work/treesummarizedexperiment/metadata.tsv
-cd work/treesummarizedexperiment
-Rscript ../../scripts/treesummarizedexperiment.R dada2 ASV_tax_species.tsv ASV_table.tsv metadata.tsv none.tree
-cp dada2_TreeSummarizedExperiment.rds "$OLDPWD/results/treesummarizedexperiment/dada2_TreeSummarizedExperiment.rds"
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.treesummarizedexperiment.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV_tax_species.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/ASV_table.tsv"
+cp "$(resolve_input_path "{input[2]}")" "$SCRATCH/metadata.tsv"
+for f in ASV_tax_species.tsv ASV_table.tsv metadata.tsv; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: treesummarizedexperiment input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
+Rscript "$ROOT/scripts/treesummarizedexperiment.R" dada2 ASV_tax_species.tsv ASV_table.tsv metadata.tsv none.tree
+publish dada2_TreeSummarizedExperiment.rds "$ROOT/{output[0]}"
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 
@@ -3157,19 +3710,47 @@ input = [
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
     "intermediates/pplace/grafted.newick",
+    "scripts/resolve_input_path.sh",
+    "scripts/treesummarizedexperiment.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/treesummarizedexperiment/pplace_TreeSummarizedExperiment.rds",
 ]
 shell = '''
-mkdir -p work/tse_pplace results/treesummarizedexperiment
-cp {input[0]} work/tse_pplace/taxonomy.tsv
-cp {input[1]} work/tse_pplace/ASV_table.tsv
-cp {input[2]} work/tse_pplace/metadata.tsv
-cp {input[3]} work/tse_pplace/grafted.newick
-cd work/tse_pplace
-Rscript ../../scripts/treesummarizedexperiment.R pplace taxonomy.tsv ASV_table.tsv metadata.tsv grafted.newick
-cp pplace_TreeSummarizedExperiment.rds "$OLDPWD/results/treesummarizedexperiment/pplace_TreeSummarizedExperiment.rds"
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.tse_pplace.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/taxonomy.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/ASV_table.tsv"
+cp "$(resolve_input_path "{input[2]}")" "$SCRATCH/metadata.tsv"
+cp "$(resolve_input_path "{input[3]}")" "$SCRATCH/grafted.newick"
+for f in taxonomy.tsv ASV_table.tsv metadata.tsv grafted.newick; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: tse_pplace input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
+Rscript "$ROOT/scripts/treesummarizedexperiment.R" pplace taxonomy.tsv ASV_table.tsv metadata.tsv grafted.newick
+publish pplace_TreeSummarizedExperiment.rds "$ROOT/{output[0]}"
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 
@@ -3188,6 +3769,9 @@ input = [
     "results/kraken2/ASV_tax.kraken2.into-qiime2.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/treesummarizedexperiment.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/treesummarizedexperiment/kraken2_TreeSummarizedExperiment.rds",
@@ -3195,6 +3779,7 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 rm -rf "$ROOT/work/tse_kraken2"
 mkdir -p "$ROOT/work/tse_kraken2" "$ROOT/results/treesummarizedexperiment"
 rm -f "$ROOT/results/treesummarizedexperiment/kraken2_TreeSummarizedExperiment.rds"
@@ -3205,9 +3790,9 @@ cleanup() {
     return "$status"
 }
 trap cleanup EXIT
-cp "$ROOT/{input[0]}" "$ROOT/work/tse_kraken2/taxonomy.tsv"
-cp "$ROOT/{input[1]}" "$ROOT/work/tse_kraken2/ASV_table.tsv"
-cp "$ROOT/{input[2]}" "$ROOT/work/tse_kraken2/metadata.tsv"
+cp "$(resolve_input_path "{input[0]}")" "$ROOT/work/tse_kraken2/taxonomy.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$ROOT/work/tse_kraken2/ASV_table.tsv"
+cp "$(resolve_input_path "{input[2]}")" "$ROOT/work/tse_kraken2/metadata.tsv"
 cd "$ROOT/work/tse_kraken2"
 if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
     cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
@@ -3238,6 +3823,9 @@ input = [
     "results/sintax/ASV_tax.sintax_format.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/treesummarizedexperiment.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/treesummarizedexperiment/sintax_TreeSummarizedExperiment.rds",
@@ -3245,6 +3833,7 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 rm -rf "$ROOT/work/tse_sintax"
 mkdir -p "$ROOT/work/tse_sintax" "$ROOT/results/treesummarizedexperiment"
 rm -f "$ROOT/results/treesummarizedexperiment/sintax_TreeSummarizedExperiment.rds"
@@ -3255,9 +3844,9 @@ cleanup() {
     return "$status"
 }
 trap cleanup EXIT
-cp "$ROOT/{input[0]}" "$ROOT/work/tse_sintax/taxonomy.tsv"
-cp "$ROOT/{input[1]}" "$ROOT/work/tse_sintax/ASV_table.tsv"
-cp "$ROOT/{input[2]}" "$ROOT/work/tse_sintax/metadata.tsv"
+cp "$(resolve_input_path "{input[0]}")" "$ROOT/work/tse_sintax/taxonomy.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$ROOT/work/tse_sintax/ASV_table.tsv"
+cp "$(resolve_input_path "{input[2]}")" "$ROOT/work/tse_sintax/metadata.tsv"
 cd "$ROOT/work/tse_sintax"
 if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
     cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
@@ -3288,6 +3877,9 @@ input = [
     "results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/treesummarizedexperiment.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/treesummarizedexperiment/vsearch_lca_TreeSummarizedExperiment.rds",
@@ -3295,6 +3887,7 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 rm -rf "$ROOT/work/tse_vsearch_lca"
 mkdir -p "$ROOT/work/tse_vsearch_lca" "$ROOT/results/treesummarizedexperiment"
 rm -f "$ROOT/results/treesummarizedexperiment/vsearch_lca_TreeSummarizedExperiment.rds"
@@ -3305,9 +3898,9 @@ cleanup() {
     return "$status"
 }
 trap cleanup EXIT
-cp "$ROOT/{input[0]}" "$ROOT/work/tse_vsearch_lca/taxonomy.tsv"
-cp "$ROOT/{input[1]}" "$ROOT/work/tse_vsearch_lca/ASV_table.tsv"
-cp "$ROOT/{input[2]}" "$ROOT/work/tse_vsearch_lca/metadata.tsv"
+cp "$(resolve_input_path "{input[0]}")" "$ROOT/work/tse_vsearch_lca/taxonomy.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$ROOT/work/tse_vsearch_lca/ASV_table.tsv"
+cp "$(resolve_input_path "{input[2]}")" "$ROOT/work/tse_vsearch_lca/metadata.tsv"
 cd "$ROOT/work/tse_vsearch_lca"
 if [ -s "$ROOT/intermediates/pplace/grafted.newick" ]; then
     cp "$ROOT/intermediates/pplace/grafted.newick" tree.newick
@@ -3364,9 +3957,19 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -rf "$ROOT/work/summary_report"
+        rm -f "$ROOT/results/summary_report/summary_report.html" "$ROOT/results/summary_report/summary_report.html.tmp.$$"
+    fi
+    return "$status"
+}
+trap cleanup EXIT
 rm -rf work/summary_report
 mkdir -p work/summary_report/xdgconfig results/summary_report
-rm -f results/summary_report/summary_report.html
+rm -f results/summary_report/summary_report.html results/summary_report/summary_report.html.tmp.$$
 cp {input[0]} work/summary_report/template.Rmd
 cp {input[1]} work/summary_report/nf-core_style.css
 cp {input[2]} work/summary_report/nf-core-ampliseq_logo_light_long.png
@@ -3467,7 +4070,10 @@ file.copy("./template.Rmd", "./template_copy.Rmd", overwrite = TRUE)
 rmarkdown::render("template_copy.Rmd", output_file = "summary_report.html", params = list(${params_string}), envir = new.env())
 REOF
 [ -s summary_report.html ] || { echo "ERROR: summary_report.html missing/empty" >&2; exit 1; }
-cp summary_report.html "$ROOT/results/summary_report/summary_report.html"
+cp summary_report.html "$ROOT/results/summary_report/summary_report.html.tmp.$$"
+mv -f "$ROOT/results/summary_report/summary_report.html.tmp.$$" "$ROOT/results/summary_report/summary_report.html"
+[ -s "$ROOT/results/summary_report/summary_report.html" ] || { echo "ERROR: published summary_report.html missing/empty" >&2; exit 1; }
+PUBLISH_OK=1
 '''
 tags = ["reporting"]
 
@@ -3492,14 +4098,40 @@ memory = "3G"
 name = "pplace_clustalo_align"
 description = "Align ASVs against the reference alignment with clustalo (PPLACE placement input)"
 when = "config.pplace_tree != \"\""
-input = ["results/dada2/ASV_seqs.fasta", "{config.pplace_aln}"]
+input = ["results/dada2/ASV_seqs.fasta", "{config.pplace_aln}", "scripts/resolve_input_path.sh"]
 output = ["intermediates/pplace/ASV.aln.fa.gz"]
 shell = '''
-mkdir -p work/pplace_clustalo_align intermediates/pplace
-cp {input[0]} work/pplace_clustalo_align/query.fasta
-cp {input[1]} work/pplace_clustalo_align/refseq.fasta
-cd work/pplace_clustalo_align
-clustalo -i query.fasta --profile1 refseq.fasta --threads={threads} --force -o >(pigz -cp {threads} > "$OLDPWD/intermediates/pplace/ASV.aln.fa.gz") && wait $!
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.pplace_clustalo_align.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/query.fasta"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/refseq.fasta"
+for f in query.fasta refseq.fasta; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: pplace_clustalo_align input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
+clustalo -i query.fasta --profile1 refseq.fasta --threads={threads} --force -o ASV.aln.fa
+[ -s ASV.aln.fa ] || { echo "ERROR: clustalo produced no alignment" >&2; exit 1; }
+if command -v pigz >/dev/null 2>&1; then
+    pigz -p {threads} -c ASV.aln.fa > ASV.aln.fa.gz
+else
+    gzip -c ASV.aln.fa > ASV.aln.fa.gz
+fi
+[ -s ASV.aln.fa.gz ] || { echo "ERROR: compressing the alignment produced an empty file" >&2; exit 1; }
+cp ASV.aln.fa.gz "$ROOT/{output[0]}.tmp.$$"
+mv -f "$ROOT/{output[0]}.tmp.$$" "$ROOT/{output[0]}"
+PUBLISH_OK=1
 '''
 tags = ["pplace", "taxonomy"]
 
@@ -3519,22 +4151,48 @@ memory = "4G"
 name = "pplace_epang_split"
 description = "Split reference+query alignment for EPA-NG (PPLACE)"
 when = "config.pplace_tree != \"\""
-input = ["intermediates/pplace/ASV.aln.fa.gz", "{config.pplace_tree}"]
+input = ["intermediates/pplace/ASV.aln.fa.gz", "{config.pplace_tree}", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/pplace/split.query.fasta.gz",
     "intermediates/pplace/split.reference.fasta.gz",
 ]
 shell = '''
-mkdir -p work/pplace_epang_split intermediates/pplace
-cp {input[0]} work/pplace_epang_split/fullaln.fa.gz
-cp {input[1]} work/pplace_epang_split/refphylogeny.tree
-cd work/pplace_epang_split
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.pplace_epang_split.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/fullaln.fa.gz"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/refphylogeny.tree"
+for f in fullaln.fa.gz refphylogeny.tree; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: pplace_epang_split input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
 gzip -cd fullaln.fa.gz > fullaln.fa
 epa-ng --split fullaln.fa refphylogeny.tree
-gzip -c query.fasta > query.fasta.gz && rm query.fasta
-gzip -c reference.fasta > reference.fasta.gz && rm reference.fasta
-cp query.fasta.gz "$OLDPWD/intermediates/pplace/split.query.fasta.gz"
-cp reference.fasta.gz "$OLDPWD/intermediates/pplace/split.reference.fasta.gz"
+[ -s query.fasta ] && [ -s reference.fasta ] || { echo "ERROR: epa-ng --split did not produce query/reference fasta" >&2; exit 1; }
+gzip -c query.fasta > query.fasta.gz
+gzip -c reference.fasta > reference.fasta.gz
+publish query.fasta.gz "$ROOT/{output[0]}"
+publish reference.fasta.gz "$ROOT/{output[1]}"
+PUBLISH_OK=1
 '''
 tags = ["pplace", "taxonomy"]
 
@@ -3559,24 +4217,53 @@ input = [
     "intermediates/pplace/split.query.fasta.gz",
     "intermediates/pplace/split.reference.fasta.gz",
     "{config.pplace_tree}",
+    "scripts/resolve_input_path.sh",
 ]
 output = [
     "intermediates/pplace/ASV.epa_result.jplace.gz",
     "intermediates/pplace/epa_info.log",
 ]
 shell = '''
-mkdir -p work/pplace_epang_place intermediates/pplace
-cp {input[0]} work/pplace_epang_place/query.fasta.gz
-cp {input[1]} work/pplace_epang_place/reference.fasta.gz
-cp {input[2]} work/pplace_epang_place/referencetree.tree
-cd work/pplace_epang_place
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.pplace_epang_place.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/query.fasta.gz"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/reference.fasta.gz"
+cp "$(resolve_input_path "{input[2]}")" "$SCRATCH/referencetree.tree"
+for f in query.fasta.gz reference.fasta.gz referencetree.tree; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: pplace_epang_place input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
 gzip -cd query.fasta.gz > query.fasta
 gzip -cd reference.fasta.gz > reference.fasta
 MODEL="{config.pplace_model}"
 epa-ng --threads {threads} ${MODEL:+--model $MODEL} --ref-msa reference.fasta --tree referencetree.tree --query query.fasta
-if [ -e epa_result.jplace ]; then gzip epa_result.jplace; fi
-if [ -e epa_result.jplace.gz ]; then cp epa_result.jplace.gz "$OLDPWD/intermediates/pplace/ASV.epa_result.jplace.gz"; fi
-if [ -e epa_info.log ]; then cp epa_info.log "$OLDPWD/intermediates/pplace/epa_info.log"; fi
+[ -s epa_result.jplace ] || { echo "ERROR: epa-ng did not produce epa_result.jplace" >&2; exit 1; }
+gzip -c epa_result.jplace > ASV.epa_result.jplace.gz
+[ -s ASV.epa_result.jplace.gz ] || { echo "ERROR: epa result gzip is empty" >&2; exit 1; }
+[ -s epa_info.log ] || { echo "ERROR: epa-ng did not produce epa_info.log" >&2; exit 1; }
+publish ASV.epa_result.jplace.gz "$ROOT/{output[0]}"
+publish epa_info.log "$ROOT/{output[1]}"
+PUBLISH_OK=1
 '''
 tags = ["pplace", "taxonomy"]
 
@@ -3595,16 +4282,42 @@ memory = "4G"
 name = "pplace_gappa_graft"
 description = "Graft placements onto the reference phylogeny with gappa (PPLACE)"
 when = "config.pplace_tree != \"\""
-input = ["intermediates/pplace/ASV.epa_result.jplace.gz"]
+input = ["intermediates/pplace/ASV.epa_result.jplace.gz", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/pplace/grafted.newick",
 ]
 shell = '''
-mkdir -p work/pplace_gappa_graft intermediates/pplace
-cp {input[0]} work/pplace_gappa_graft/ASV.jplace.gz
-cd work/pplace_gappa_graft
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.pplace_gappa_graft.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV.jplace.gz"
+[ -s "$SCRATCH/ASV.jplace.gz" ] || { echo "ERROR: pplace_gappa_graft input missing/empty" >&2; exit 1; }
+cd "$SCRATCH"
 gappa examine graft --threads {threads} --file-prefix grafted. --jplace-path ASV.jplace.gz
-cp grafted.newick "$OLDPWD/intermediates/pplace/grafted.newick"
+[ -s grafted.newick ] || { echo "ERROR: gappa examine graft did not produce grafted.newick" >&2; exit 1; }
+publish grafted.newick "$ROOT/{output[0]}"
+PUBLISH_OK=1
 '''
 tags = ["pplace", "taxonomy"]
 
@@ -3628,6 +4341,7 @@ when = "config.pplace_tree != \"\" && config.pplace_taxonomy != \"\""
 input = [
     "intermediates/pplace/ASV.epa_result.jplace.gz",
     "{config.pplace_taxonomy}",
+    "scripts/resolve_input_path.sh",
 ]
 output = [
     "intermediates/pplace/assign.taxonomy.profile.tsv",
@@ -3637,12 +4351,41 @@ output = [
     "intermediates/pplace/assign.taxonomy.sativa.tsv",
 ]
 shell = '''
-mkdir -p work/pplace_gappa_assign intermediates/pplace
-cp {input[0]} work/pplace_gappa_assign/ASV.jplace.gz
-cp {input[1]} work/pplace_gappa_assign/taxonomy.tsv
-cd work/pplace_gappa_assign
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.pplace_gappa_assign.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV.jplace.gz"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/taxonomy.tsv"
+for f in ASV.jplace.gz taxonomy.tsv; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: pplace_gappa_assign input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
 gappa examine assign --threads {threads} --jplace-path ASV.jplace.gz --taxon-file taxonomy.tsv --file-prefix assign. --per-query-results --krona --sativa
-cp assign.taxonomy.profile.tsv assign.taxonomy.labelled_tree.newick assign.taxonomy.per_query.tsv assign.taxonomy.krona.profile assign.taxonomy.sativa.tsv "$OLDPWD/intermediates/pplace/"
+publish assign.taxonomy.profile.tsv "$ROOT/{output[0]}"
+publish assign.taxonomy.labelled_tree.newick "$ROOT/{output[1]}"
+publish assign.taxonomy.per_query.tsv "$ROOT/{output[2]}"
+publish assign.taxonomy.krona.profile "$ROOT/{output[3]}"
+publish assign.taxonomy.sativa.tsv "$ROOT/{output[4]}"
+PUBLISH_OK=1
 '''
 tags = ["pplace", "taxonomy"]
 
@@ -3661,18 +4404,47 @@ memory = "4G"
 name = "pplace_gappa_heattree"
 description = "Heat tree of placement abundances with gappa (PPLACE)"
 when = "config.pplace_tree != \"\""
-input = ["intermediates/pplace/ASV.epa_result.jplace.gz"]
+input = ["intermediates/pplace/ASV.epa_result.jplace.gz", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/pplace/heattree.newick",
     "intermediates/pplace/heattree.colours.txt",
 ]
 shell = '''
-mkdir -p work/pplace_gappa_heattree intermediates/pplace
-cp {input[0]} work/pplace_gappa_heattree/ASV.jplace.gz
-cd work/pplace_gappa_heattree
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.pplace_gappa_heattree.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV.jplace.gz"
+[ -s "$SCRATCH/ASV.jplace.gz" ] || { echo "ERROR: pplace_gappa_heattree input missing/empty" >&2; exit 1; }
+cd "$SCRATCH"
 gappa examine heat-tree --threads {threads} --file-prefix heattree. --jplace-path ASV.jplace.gz --write-nexus-tree --write-phyloxml-tree --write-svg-tree --log-file heattree.log
-grep '^ *At' heattree.log > heattree.colours.txt
-cp heattree.newick heattree.colours.txt "$OLDPWD/intermediates/pplace/"
+[ -s heattree.log ] || { echo "ERROR: gappa heat-tree did not produce heattree.log" >&2; exit 1; }
+awk '/^ *At/' heattree.log > heattree.colours.txt
+[ -s heattree.newick ] || { echo "ERROR: gappa heat-tree did not produce heattree.newick" >&2; exit 1; }
+[ -s heattree.colours.txt ] || { echo "ERROR: heattree.colours.txt is empty (no 'At' colour lines in heattree.log)" >&2; exit 1; }
+publish heattree.newick "$ROOT/{output[0]}"
+publish heattree.colours.txt "$ROOT/{output[1]}"
+PUBLISH_OK=1
 '''
 tags = ["pplace", "taxonomy"]
 
@@ -3692,19 +4464,44 @@ memory = "4G"
 name = "pplace_format_tax"
 description = "Format gappa per-query placements into a taxonomy table (PPLACE)"
 when = "config.pplace_tree != \"\" && config.pplace_taxonomy != \"\""
-input = ["intermediates/pplace/assign.taxonomy.per_query.tsv"]
+input = ["intermediates/pplace/assign.taxonomy.per_query.tsv", "scripts/resolve_input_path.sh", "scripts/format_pplacetax.R"]
 output = [
     "intermediates/pplace/pplace_taxonomy.per_query_unique.tsv",
     "results/pplace/{config.pplace_name}.taxonomy.tsv",
 ]
 shell = '''
-mkdir -p work/pplace_format_tax results/pplace
-cp {input[0]} work/pplace_format_tax/tax.tsv
-cd work/pplace_format_tax
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.pplace_format_tax.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/tax.tsv"
+[ -s "$SCRATCH/tax.tsv" ] || { echo "ERROR: pplace_format_tax input missing/empty" >&2; exit 1; }
+cd "$SCRATCH"
 NAME="{config.pplace_name}"
-Rscript ../../scripts/format_pplacetax.R ${NAME:-user_tree} tax.tsv
-cp ${NAME:-user_tree}.taxonomy.per_query_unique.tsv "$OLDPWD/intermediates/pplace/pplace_taxonomy.per_query_unique.tsv"
-cp ${NAME:-user_tree}.taxonomy.tsv "$OLDPWD/results/pplace/{config.pplace_name}.taxonomy.tsv"
+Rscript "$ROOT/scripts/format_pplacetax.R" "${NAME:-user_tree}" tax.tsv
+publish "${NAME:-user_tree}.taxonomy.per_query_unique.tsv" "$ROOT/{output[0]}"
+publish "${NAME:-user_tree}.taxonomy.tsv" "$ROOT/{output[1]}"
+PUBLISH_OK=1
 '''
 tags = ["pplace", "taxonomy"]
 
@@ -3724,14 +4521,39 @@ memory = "6G"
 name = "pplace_reformat_tax"
 description = "Reformat the PPLACE taxonomy for phyloseq (PPLACE)"
 when = "config.pplace_tree != \"\" && config.pplace_taxonomy != \"\""
-input = ["results/pplace/{config.pplace_name}.taxonomy.tsv"]
+input = ["results/pplace/{config.pplace_name}.taxonomy.tsv", "scripts/resolve_input_path.sh", "scripts/reformat_tax_for_phyloseq.py"]
 output = ["results/pplace/reformat_{config.pplace_name}.taxonomy.tsv"]
 shell = '''
-mkdir -p work/pplace_reformat_tax
-cp {input[0]} work/pplace_reformat_tax/tax.tsv
-cd work/pplace_reformat_tax
-python3 ../../scripts/reformat_tax_for_phyloseq.py tax.tsv reformat_tax.tsv
-cp reformat_tax.tsv "$OLDPWD/results/pplace/reformat_{config.pplace_name}.taxonomy.tsv"
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.pplace_reformat_tax.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/tax.tsv"
+[ -s "$SCRATCH/tax.tsv" ] || { echo "ERROR: pplace_reformat_tax input missing/empty" >&2; exit 1; }
+cd "$SCRATCH"
+python3 "$ROOT/scripts/reformat_tax_for_phyloseq.py" tax.tsv reformat_tax.tsv
+publish reformat_tax.tsv "$ROOT/{output[0]}"
+PUBLISH_OK=1
 '''
 tags = ["pplace", "taxonomy"]
 
@@ -3753,26 +4575,52 @@ memory = "1G"
 name = "kraken2_db_prep"
 description = "Prepare the kraken2 database (untar bundles, validate directories)"
 when = "config.kraken2_ref_tax_custom != \"\""
-input = ["{config.kraken2_ref_tax_custom}"]
+input = ["{config.kraken2_ref_tax_custom}", "scripts/resolve_input_path.sh"]
 output = ["intermediates/kraken2/db.ready"]
 shell = '''
-mkdir -p work/kraken2_db_prep intermediates/kraken2
-DB="{config.kraken2_ref_tax_custom}"
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+WORK="$ROOT/work/kraken2_db_prep"
+OUT="$ROOT/intermediates/kraken2/db.ready"
+DB="$(resolve_input_path "{config.kraken2_ref_tax_custom}")"
+rm -rf "$WORK"
+mkdir -p "$ROOT/work" "$ROOT/intermediates/kraken2"
+rm -f "$OUT" "$OUT.tmp.$$"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        rm -f "$OUT" "$OUT.tmp.$$"
+        rm -rf "$WORK"
+    fi
+    return "$status"
+}
+trap cleanup EXIT
+mkdir -p "$WORK"
+cd "$WORK"
 if [ -d "$DB" ]; then
     cp -r "$DB"/. ./db/
-    DB="$PWD/db"
+    DB="$WORK/db"
 elif [[ "$DB" == *.tar.gz || "$DB" == *.tgz ]]; then
     tar xzf "$DB"
-    DB=$(basename "$DB" .tar.gz); DB=${DB%.tgz}
-    mkdir -p "$DB"
-    mv *.k2d "$DB" 2>/dev/null || echo "nothing to do"
-    DB="$PWD/$DB"
+    name=$(basename "$DB")
+    name=${name%.tar.gz}
+    name=${name%.tgz}
+    mkdir -p "$name"
+    shopt -s nullglob
+    k2d=( *.k2d )
+    if [ "${#k2d[@]}" -gt 0 ]; then mv "${k2d[@]}" "$name/"; fi
+    DB="$WORK/$name"
 else
     echo "kraken2_ref_tax_custom is neither a directory nor a file that ends in '.tar.gz' or '.tgz'" >&2
     exit 1
 fi
-echo "$DB" > db.ready
-cp db.ready "$OLDPWD/intermediates/kraken2/db.ready"
+[ -d "$DB" ] || { echo "ERROR: staged kraken2 database directory missing: $DB" >&2; exit 1; }
+printf '%s\n' "$DB" > "$ROOT/intermediates/kraken2/db.ready.tmp.$$"
+[ -s "$ROOT/intermediates/kraken2/db.ready.tmp.$$" ] || { echo "ERROR: db.ready is empty" >&2; exit 1; }
+mv -f "$ROOT/intermediates/kraken2/db.ready.tmp.$$" "$OUT"
+PUBLISH_OK=1
 '''
 tags = ["kraken2", "taxonomy"]
 
@@ -3799,19 +4647,47 @@ when = "config.kraken2_ref_tax_custom != \"\""
 input = [
     "results/dada2/ASV_seqs.fasta",
     "intermediates/kraken2/db.ready",
+    "scripts/resolve_input_path.sh",
 ]
 output = [
     "intermediates/kraken2/ASV_tax.kraken2.kraken2.report.txt",
     "intermediates/kraken2/ASV_tax.kraken2.classifiedreads.txt",
 ]
 shell = '''
-mkdir -p work/kraken2_classify intermediates/kraken2
-cp {input[0]} work/kraken2_classify/ASV_tax.fasta
-cd work/kraken2_classify
-DB=$(cat ../../intermediates/kraken2/db.ready)
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.kraken2_classify.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+[ -s "$ROOT/intermediates/kraken2/db.ready" ] || { echo "ERROR: missing kraken2 db.ready; run kraken2_db_prep first" >&2; exit 1; }
+DB=$(cat "$ROOT/intermediates/kraken2/db.ready")
+[ -d "$DB" ] || { echo "ERROR: kraken2 database directory missing: $DB" >&2; exit 1; }
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV_tax.fasta"
+[ -s "$SCRATCH/ASV_tax.fasta" ] || { echo "ERROR: kraken2_classify input missing/empty" >&2; exit 1; }
+cd "$SCRATCH"
 kraken2 --db "$DB" --threads {threads} --report ASV_tax.kraken2.report.txt --output ASV_tax.kraken2.classifiedreads.txt --use-names --confidence {config.kraken2_confidence} ASV_tax.fasta
-cp ASV_tax.kraken2.report.txt "$OLDPWD/intermediates/kraken2/ASV_tax.kraken2.kraken2.report.txt"
-cp ASV_tax.kraken2.classifiedreads.txt "$OLDPWD/intermediates/kraken2/ASV_tax.kraken2.classifiedreads.txt"
+publish ASV_tax.kraken2.report.txt "$ROOT/{output[0]}"
+publish ASV_tax.kraken2.classifiedreads.txt "$ROOT/{output[1]}"
+PUBLISH_OK=1
 '''
 tags = ["kraken2", "taxonomy"]
 
@@ -3834,6 +4710,8 @@ when = "config.kraken2_ref_tax_custom != \"\""
 input = [
     "intermediates/kraken2/ASV_tax.kraken2.kraken2.report.txt",
     "intermediates/kraken2/ASV_tax.kraken2.classifiedreads.txt",
+    "scripts/resolve_input_path.sh",
+    "scripts/format_taxresults_kraken2.R",
 ]
 output = [
     "intermediates/kraken2/ASV_tax.kraken2.keys.tsv",
@@ -3842,16 +4720,41 @@ output = [
     "results/kraken2/ASV_tax.kraken2.into-qiime2.tsv",
 ]
 shell = '''
-mkdir -p work/kraken2_format_taxresults results/kraken2
-cp {input[0]} work/kraken2_format_taxresults/report.txt
-cp {input[1]} work/kraken2_format_taxresults/classifiedreads.txt
-cd work/kraken2_format_taxresults
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.kraken2_format_taxresults.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/report.txt"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/classifiedreads.txt"
+for f in report.txt classifiedreads.txt; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: kraken2_format_taxresults input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
 LEVELS="{config.kraken2_assign_taxlevels}"
-Rscript ../../scripts/format_taxresults_kraken2.R report.txt classifiedreads.txt ${LEVELS:-"D,P,C,O,F,G,S"}
-cp ASV_tax.kraken2.keys.tsv "$OLDPWD/intermediates/kraken2/ASV_tax.kraken2.keys.tsv"
-cp ASV_tax.kraken2.complete.tsv "$OLDPWD/intermediates/kraken2/ASV_tax.kraken2.complete.tsv"
-cp ASV_tax.kraken2.tsv "$OLDPWD/results/kraken2/ASV_tax.kraken2.tsv"
-cp ASV_tax.kraken2.into-qiime2.tsv "$OLDPWD/results/kraken2/ASV_tax.kraken2.into-qiime2.tsv"
+Rscript "$ROOT/scripts/format_taxresults_kraken2.R" ASV_tax report.txt classifiedreads.txt "${LEVELS:-D,P,C,O,F,G,S}"
+publish ASV_tax.kraken2.keys.tsv "$ROOT/{output[0]}"
+publish ASV_tax.kraken2.complete.tsv "$ROOT/{output[1]}"
+publish ASV_tax.kraken2.tsv "$ROOT/{output[2]}"
+publish ASV_tax.kraken2.into-qiime2.tsv "$ROOT/{output[3]}"
+PUBLISH_OK=1
 '''
 tags = ["kraken2", "taxonomy"]
 
@@ -3874,27 +4777,55 @@ memory = "3G"
 name = "sintax_format_db"
 description = "Prepare the user SINTAX reference database (gzip-validate + info file)"
 when = "config.sintax_ref_tax_custom != \"\""
-input = ["{config.sintax_ref_tax_custom}"]
+input = ["{config.sintax_ref_tax_custom}", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/sintax/sintaxdb.fa.gz",
     "intermediates/sintax/ref_taxonomy_sintax.txt",
 ]
 shell = '''
-mkdir -p work/sintax_format_db intermediates/sintax
-cp {input[0]} work/sintax_format_db/database
-cd work/sintax_format_db
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.sintax_format_db.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/database"
+[ -s "$SCRATCH/database" ] || { echo "ERROR: sintax_format_db input missing/empty" >&2; exit 1; }
+cd "$SCRATCH"
 set -- $(head -c2 database | od -An -t u1)
 if [ "$#" -ge 2 ] && [ "$1" = "31" ] && [ "$2" = "139" ]; then
     cp -fL database sintaxdb.fa.gz
 else
     gzip -c database > sintaxdb.fa.gz
 fi
+[ -s sintaxdb.fa.gz ] || { echo "ERROR: sintax_format_db produced empty sintaxdb.fa.gz" >&2; exit 1; }
 printf '%s\n' \
     "--sintax_ref_tax_custom: {config.sintax_ref_tax_custom}" \
     "Title: User-supplied SINTAX reference" \
     "Citation: Not specified" \
     "dbversion label: user_supplied" > ref_taxonomy_sintax.txt
-cp sintaxdb.fa.gz ref_taxonomy_sintax.txt "$OLDPWD/intermediates/sintax/"
+[ -s ref_taxonomy_sintax.txt ] || { echo "ERROR: sintax_format_db produced empty metadata" >&2; exit 1; }
+publish sintaxdb.fa.gz "$ROOT/{output[0]}"
+publish ref_taxonomy_sintax.txt "$ROOT/{output[1]}"
+PUBLISH_OK=1
 '''
 tags = ["sintax", "taxonomy"]
 
@@ -3916,15 +4847,41 @@ when = "config.sintax_ref_tax_custom != \"\""
 input = [
     "results/dada2/ASV_seqs.fasta",
     "intermediates/sintax/sintaxdb.fa.gz",
+    "scripts/resolve_input_path.sh",
 ]
 output = ["intermediates/sintax/ASV_tax.sintax.tsv"]
 shell = '''
-mkdir -p work/sintax_classify intermediates/sintax
-cp {input[0]} work/sintax_classify/ASV_tax.fasta
-cp {input[1]} work/sintax_classify/sintaxdb.fa.gz
-cd work/sintax_classify
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.sintax_classify.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV_tax.fasta"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/sintaxdb.fa.gz"
+for f in ASV_tax.fasta sintaxdb.fa.gz; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: sintax_classify input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
 vsearch --sintax ASV_tax.fasta --db sintaxdb.fa.gz --threads {threads} --gzip_decompress --sintax_cutoff {config.sintax_cutoff} --randseed {config.seed} --tabbedout ASV_tax.sintax.tsv
-cp ASV_tax.sintax.tsv "$OLDPWD/intermediates/sintax/ASV_tax.sintax.tsv"
+publish ASV_tax.sintax.tsv "$ROOT/{output[0]}"
+PUBLISH_OK=1
 '''
 tags = ["sintax", "taxonomy"]
 
@@ -3948,16 +4905,43 @@ when = "config.sintax_ref_tax_custom != \"\""
 input = [
     "intermediates/sintax/ASV_tax.sintax.tsv",
     "results/dada2/ASV_seqs.fasta",
+    "scripts/resolve_input_path.sh",
+    "scripts/convert_sintax_output.py",
 ]
 output = ["results/sintax/ASV_tax.sintax_format.tsv"]
 shell = '''
-mkdir -p work/sintax_format_tax results/sintax
-cp {input[0]} work/sintax_format_tax/sintax.tsv
-cp {input[1]} work/sintax_format_tax/ASV_tax.fasta
-cd work/sintax_format_tax
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.sintax_format_tax.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/sintax.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/ASV_tax.fasta"
+for f in sintax.tsv ASV_tax.fasta; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: sintax_format_tax input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
 LEVELS="{config.sintax_assign_taxlevels}"
-python3 ../../scripts/convert_sintax_output.py -i sintax.tsv -f ASV_tax.fasta -o sintax_format.tsv -t "${LEVELS:-Kingdom,Phylum,Class,Order,Family,Genus,Species}" -d user_supplied
-cp sintax_format.tsv "$OLDPWD/results/sintax/ASV_tax.sintax_format.tsv"
+python3 "$ROOT/scripts/convert_sintax_output.py" -i sintax.tsv -f ASV_tax.fasta -o sintax_format.tsv -t "${LEVELS:-Kingdom,Phylum,Class,Order,Family,Genus,Species}" -d user_supplied
+publish sintax_format.tsv "$ROOT/{output[0]}"
+PUBLISH_OK=1
 '''
 tags = ["sintax", "taxonomy"]
 
@@ -3978,27 +4962,55 @@ memory = "2G"
 name = "vsearch_lca_format_db"
 description = "Prepare the user VSEARCH LCA reference database (gzip-validate + info file)"
 when = "config.vsearch_lca_ref_tax_custom != \"\""
-input = ["{config.vsearch_lca_ref_tax_custom}"]
+input = ["{config.vsearch_lca_ref_tax_custom}", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/vsearch_lca/sintaxdb.fa.gz",
     "intermediates/vsearch_lca/ref_taxonomy_vsearch_lca.txt",
 ]
 shell = '''
-mkdir -p work/vsearch_lca_format_db intermediates/vsearch_lca
-cp {input[0]} work/vsearch_lca_format_db/database
-cd work/vsearch_lca_format_db
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.vsearch_lca_format_db.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/database"
+[ -s "$SCRATCH/database" ] || { echo "ERROR: vsearch_lca_format_db input missing/empty" >&2; exit 1; }
+cd "$SCRATCH"
 set -- $(head -c2 database | od -An -t u1)
 if [ "$#" -ge 2 ] && [ "$1" = "31" ] && [ "$2" = "139" ]; then
     cp -fL database sintaxdb.fa.gz
 else
     gzip -c database > sintaxdb.fa.gz
 fi
+[ -s sintaxdb.fa.gz ] || { echo "ERROR: vsearch_lca_format_db produced empty sintaxdb.fa.gz" >&2; exit 1; }
 printf '%s\n' \
     "--vsearch_lca_ref_tax_custom: {config.vsearch_lca_ref_tax_custom}" \
     "Title: User-supplied VSEARCH LCA reference" \
     "Citation: Not specified" \
     "dbversion label: user_supplied" > ref_taxonomy_vsearch_lca.txt
-cp sintaxdb.fa.gz ref_taxonomy_vsearch_lca.txt "$OLDPWD/intermediates/vsearch_lca/"
+[ -s ref_taxonomy_vsearch_lca.txt ] || { echo "ERROR: vsearch_lca_format_db produced empty metadata" >&2; exit 1; }
+publish sintaxdb.fa.gz "$ROOT/{output[0]}"
+publish ref_taxonomy_vsearch_lca.txt "$ROOT/{output[1]}"
+PUBLISH_OK=1
 '''
 tags = ["vsearch", "taxonomy"]
 
@@ -4021,16 +5033,42 @@ when = "config.vsearch_lca_ref_tax_custom != \"\""
 input = [
     "results/dada2/ASV_seqs.fasta",
     "intermediates/vsearch_lca/sintaxdb.fa.gz",
+    "scripts/resolve_input_path.sh",
 ]
 output = ["intermediates/vsearch_lca/ASV_tax.lca", "intermediates/vsearch_lca/ASV_tax_vsearch_lca.txt"]
 shell = '''
-mkdir -p work/vsearch_lca_classify intermediates/vsearch_lca
-cp {input[0]} work/vsearch_lca_classify/ASV_tax.fasta
-cp {input[1]} work/vsearch_lca_classify/sintaxdb.fa.gz
-cd work/vsearch_lca_classify
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.vsearch_lca_classify.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/ASV_tax.fasta"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/sintaxdb.fa.gz"
+for f in ASV_tax.fasta sintaxdb.fa.gz; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: vsearch_lca_classify input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
 vsearch --usearch_global ASV_tax.fasta --db sintaxdb.fa.gz --id {config.vsearch_lca_id} --threads {threads} --gzip_decompress --top_hits_only --output_no_hits --maxaccepts {config.vsearch_lca_maxaccepts} --maxrejects {config.vsearch_lca_maxrejects} --lca_cutoff {config.vsearch_lca_lca_cutoff} --query_cov {config.vsearch_lca_query_cov} --n_mismatch --notrunclabels --blast6out ASV_tax.txt --lcaout ASV_tax.lca
-cp ASV_tax.lca "$OLDPWD/intermediates/vsearch_lca/ASV_tax.lca"
-cp ASV_tax.txt "$OLDPWD/intermediates/vsearch_lca/ASV_tax_vsearch_lca.txt"
+publish ASV_tax.lca "$ROOT/{output[0]}"
+publish ASV_tax.txt "$ROOT/{output[1]}"
+PUBLISH_OK=1
 '''
 tags = ["vsearch", "taxonomy"]
 
@@ -4053,16 +5091,43 @@ when = "config.vsearch_lca_ref_tax_custom != \"\""
 input = [
     "intermediates/vsearch_lca/ASV_tax.lca",
     "results/dada2/ASV_seqs.fasta",
+    "scripts/resolve_input_path.sh",
+    "scripts/convert_vsearch_lca_output.py",
 ]
 output = ["results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv"]
 shell = '''
-mkdir -p work/vsearch_lca_format_tax results/vsearch_lca
-cp {input[0]} work/vsearch_lca_format_tax/lca.tsv
-cp {input[1]} work/vsearch_lca_format_tax/ASV_tax.fasta
-cd work/vsearch_lca_format_tax
+set -euo pipefail
+ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
+PUBLISH_OK=0
+cleanup() {
+    status=$?
+    if [ "${PUBLISH_OK:-0}" != "1" ]; then
+        for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; done
+    fi
+    if [ -n "${SCRATCH:-}" ]; then rm -rf "$SCRATCH"; fi
+    return "$status"
+}
+trap cleanup EXIT
+publish() {
+    src="$1"; dst="$2"
+    [ -s "$src" ] || { echo "ERROR: missing or empty output: $src" >&2; exit 1; }
+    mkdir -p "${dst%/*}"
+    cp "$src" "$dst.tmp.$$"
+    mv -f "$dst.tmp.$$" "$dst"
+    [ -s "$dst" ] || { echo "ERROR: published output missing/empty: $dst" >&2; exit 1; }
+}
+mkdir -p "$ROOT/work"
+SCRATCH=$(mktemp -d "$ROOT/work/.vsearch_lca_format_tax.XXXXXX")
+for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
+cp "$(resolve_input_path "{input[0]}")" "$SCRATCH/lca.tsv"
+cp "$(resolve_input_path "{input[1]}")" "$SCRATCH/ASV_tax.fasta"
+for f in lca.tsv ASV_tax.fasta; do [ -s "$SCRATCH/$f" ] || { echo "ERROR: vsearch_lca_format_tax input missing/empty: $f" >&2; exit 1; }; done
+cd "$SCRATCH"
 LEVELS="{config.vsearch_lca_assign_taxlevels}"
-python3 ../../scripts/convert_vsearch_lca_output.py -i lca.tsv -f ASV_tax.fasta -o vsearch_lca_format.tsv -t "${LEVELS:-Kingdom,Phylum,Class,Order,Family,Genus,Species}"
-cp vsearch_lca_format.tsv "$OLDPWD/results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv"
+python3 "$ROOT/scripts/convert_vsearch_lca_output.py" -i lca.tsv -f ASV_tax.fasta -o vsearch_lca_format.tsv -t "${LEVELS:-Kingdom,Phylum,Class,Order,Family,Genus,Species}"
+publish vsearch_lca_format.tsv "$ROOT/{output[0]}"
+PUBLISH_OK=1
 '''
 tags = ["vsearch", "taxonomy"]
 
@@ -4085,7 +5150,7 @@ memory = "2G"
 name = "sidle_db_prep"
 description = "Validate and stage the SIDLE custom reference database"
 when = "config.sidle_ref_tax_custom != \"\""
-input = ["{config.sidle_ref_tax_custom}"]
+input = ["{config.sidle_ref_tax_custom}", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/sidle/db.ready",
     "intermediates/sidle/db_taxonomy.txt",
@@ -4094,6 +5159,7 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 PUBLISH_OK=0
 cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
 trap cleanup_outputs EXIT
@@ -4105,8 +5171,8 @@ export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
 export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
 mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle
 for f in {output}; do rm -rf "$ROOT/$f"; done
-TAX="{config.sidle_ref_tax_custom}"
-SEQ="{config.sidle_ref_seq_custom}"
+TAX="$(resolve_input_path "{config.sidle_ref_tax_custom}")"
+SEQ="$(resolve_input_path "{config.sidle_ref_seq_custom}")"
 REG="{config.sidle_regions}"
 LEN="{config.sidle_trim_lengths}"
 FW="{config.sidle_fw_primers}"
@@ -4125,9 +5191,9 @@ done
 for list in "$REG" "$LEN" "$FW" "$RV"; do
     echo "$list" | awk -F, '{ for (i=1;i<=NF;i++) { gsub(/^[ 	]+|[ 	]+$/, "", $i); if ($i == "") exit 1 } }' || { echo "SIDLE: empty entry in a sidle parameter list" >&2; exit 1; }
 done
-ALN="{config.sidle_ref_aln_custom}"
+ALN="$(resolve_input_path "{config.sidle_ref_aln_custom}")"
 if [ -n "$ALN" ] && [ ! -f "$ALN" ]; then echo "SIDLE: sidle_ref_aln_custom file not found: $ALN" >&2; exit 1; fi
-TREE="{config.sidle_ref_tree_custom}"
+TREE="$(resolve_input_path "{config.sidle_ref_tree_custom}")"
 if [ -n "$TREE" ] && [ ! -f "$TREE" ]; then echo "SIDLE: sidle_ref_tree_custom file not found: $TREE" >&2; exit 1; fi
 cp "$TAX" "$WRK/db_taxonomy.txt"
 cp "$SEQ" "$WRK/db_sequences.fasta"
@@ -4215,11 +5281,12 @@ memory = "3G"
 name = "sidle_indbaligned"
 description = "Import SIDLE custom aligned reference sequences into QIIME2"
 when = "config.sidle_ref_tax_custom != \"\" && config.sidle_ref_aln_custom != \"\""
-input = ["intermediates/sidle/db.ready"]
+input = ["intermediates/sidle/db.ready", "scripts/resolve_input_path.sh"]
 output = ["intermediates/sidle/db_alignedsequences.qza"]
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 PUBLISH_OK=0
 cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
 trap cleanup_outputs EXIT
@@ -4231,7 +5298,7 @@ export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
 mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle
 for f in {output}; do rm -rf "$ROOT/$f"; done
 cp {input[0]} "$WRK/"
-cp "{config.sidle_ref_aln_custom}" "$WRK/db_aligned.fasta"
+cp "$(resolve_input_path "{config.sidle_ref_aln_custom}")" "$WRK/db_aligned.fasta"
 cd "$WRK"
 qiime tools import --input-path db_aligned.fasta --output-path db_alignedsequences.qza --type 'FeatureData[AlignedSequence]'
 [ -s db_alignedsequences.qza ] || { echo "ERROR: SIDLE aligned import missing/empty" >&2; exit 1; }
@@ -4626,6 +5693,8 @@ when = "config.sidle_ref_tax_custom != \"\""
 input = [
     "intermediates/sidle/reconstruction_map.qza",
     "intermediates/sidle/reconstruction_summary.qza",
+    "scripts/resolve_input_path.sh",
+    "scripts/sidle_prefilter_tablerecon.sh",
 ]
 expand_inputs = [
     { pattern = "intermediates/sidle/trimmed/{region}_table.qza", variables = { region = "config.sidle_regions" } },
@@ -4638,6 +5707,7 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 PUBLISH_OK=0
 cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
 trap cleanup_outputs EXIT
@@ -4649,7 +5719,13 @@ export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
 mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle
 for f in {output}; do rm -rf "$ROOT/$f"; done
 ALLIN=()
-while IFS= read -r _line; do ALLIN+=("$_line"); done < <(printf '%s\n' {input})
+while IFS= read -r _line; do
+    case "$_line" in
+        scripts/resolve_input_path.sh|*/scripts/resolve_input_path.sh|scripts/sidle_prefilter_tablerecon.sh|*/scripts/sidle_prefilter_tablerecon.sh)
+            continue ;;
+    esac
+    ALLIN+=("$_line")
+done < <(printf '%s\n' {input})
 N=$(( (${#ALLIN[@]} - 2) / 2 ))
 if [ "$N" -lt 1 ] || [ $((2 * N + 2)) -ne "${#ALLIN[@]}" ]; then echo "SIDLE: unexpected table reconstruction input count ${#ALLIN[@]}" >&2; exit 1; fi
 MAP=${ALLIN[0]}
@@ -4670,7 +5746,7 @@ for ((i=0; i<N; i++)); do
 done
 qiime sidle reconstruct-counts --p-n-workers {threads} $REGION_INPUT --i-database-map reconstruction_map.qza --i-database-summary reconstruction_summary.qza --o-reconstructed-table reconstruction_table.qza
 [ -s reconstruction_table.qza ] || { echo "ERROR: reconstruct-counts output missing/empty" >&2; exit 1; }
-qiime feature-table summarize --i-table reconstruction_table.qza --m-metadata-file "$ROOT/{config.metadata_file}" --o-visualization reconstructed_table.qzv
+qiime feature-table summarize --i-table reconstruction_table.qza --m-metadata-file "$(resolve_input_path "{config.metadata_file}")" --o-visualization reconstructed_table.qzv
 mkdir -p exported_table
 qiime tools export --input-path reconstruction_table.qza --output-path exported_table
 [ -s exported_table/feature-table.biom ] || { echo "ERROR: reconstructed feature table export missing/empty" >&2; exit 1; }
@@ -4762,6 +5838,7 @@ when = "config.sidle_ref_tax_custom != \"\""
 input = [
     "intermediates/sidle/reconstruction_taxonomy.tsv",
     "intermediates/sidle/reconstructed_feature-table.tsv",
+    "scripts/sidle_filttax.R",
 ]
 output = [
     "results/sidle/reconstructed_taxonomy.tsv",
@@ -4866,6 +5943,7 @@ when = "config.sidle_ref_tax_custom != \"\" && config.sidle_ref_aln_custom != \"
 input = [
     "results/sidle/reconstructed_fragments.fasta",
     "{config.sidle_ref_tree_custom}",
+    "scripts/resolve_input_path.sh",
 ]
 output = [
     "results/sidle/reconstructed_tree.qza",
@@ -4874,6 +5952,7 @@ output = [
 shell = '''
 set -euo pipefail
 ROOT="$PWD"
+. "$ROOT/scripts/resolve_input_path.sh"
 PUBLISH_OK=0
 cleanup_outputs() { if [ "${PUBLISH_OK:-0}" != "1" ]; then for f in {output}; do rm -rf "$ROOT/$f"; done; fi; }
 trap cleanup_outputs EXIT
@@ -4884,8 +5963,8 @@ export MPLCONFIGDIR="$ROOT/$WRK/mplconfigdir"
 export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
 mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" results/sidle
 for f in {output}; do rm -rf "$ROOT/$f"; done
-cp {input[0]} "$WRK/reconstructed_fragments.fasta"
-cp {input[1]} "$WRK/ref_db_tree.qza"
+cp "$(resolve_input_path "{input[0]}")" "$WRK/reconstructed_fragments.fasta"
+cp "$(resolve_input_path "{input[1]}")" "$WRK/ref_db_tree.qza"
 cd "$WRK"
 qiime fragment-insertion sepp --p-threads {threads} --i-representative-sequences reconstructed_fragments.fasta --i-reference-database ref_db_tree.qza --o-tree reconstructed_tree.qza --o-placements reconstruction_placements.qza
 [ -s reconstructed_tree.qza ] || { echo "ERROR: SEPP tree output missing/empty" >&2; exit 1; }

@@ -13,6 +13,10 @@
 # work starts so a failed or forced --rerun cannot reuse them as fresh results.
 set -euo pipefail
 
+# Locate sibling scripts relative to this script (works from the repo root,
+# an external --workdir with source-linked scripts, or an absolute path).
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
 if [ "$#" -ne 15 ]; then
     echo "Usage: $0 <input_fasta> <chunk_stem> <workdir> <assign_suffix> <assign_db> <species_db> <taxlevels_csv> <seed> <threads> <min_boot> <try_rc> <allow_multiple> <chunksize> <out_assign_tsv> <out_species_tsv>" >&2
     exit 2
@@ -85,7 +89,7 @@ for ((i=1; i<=nchunks; i++)); do
     seen_seq=$((seen_seq + chunk_n))
 
     echo "chunk $i/$nchunks: assignTaxonomy ($chunk_n sequences)" >&2
-    if ! Rscript scripts/dada2_assign_taxonomy.R "$chunk" "$assign_db" "$assign_suffix" "$taxlevels" "$seed" "$threads" "$min_boot" "$try_rc" "$workdir"; then
+    if ! Rscript "$SCRIPT_DIR/dada2_assign_taxonomy.R" "$chunk" "$assign_db" "$assign_suffix" "$taxlevels" "$seed" "$threads" "$min_boot" "$try_rc" "$workdir"; then
         echo "ERROR: dada2_assign_taxonomy.R failed on chunk $i ($chunk)" >&2
         exit 1
     fi
@@ -95,7 +99,7 @@ for ((i=1; i<=nchunks; i++)); do
     [ -s "$rds" ] || { echo "ERROR: assignTaxonomy produced no RDS for chunk $i: $rds" >&2; exit 1; }
 
     echo "chunk $i/$nchunks: addSpecies" >&2
-    if ! Rscript scripts/dada2_add_species.R "$rds" "$species_db" "$taxlevels" "$seed" "$allow_multiple" "$try_rc" "$workdir"; then
+    if ! Rscript "$SCRIPT_DIR/dada2_add_species.R" "$rds" "$species_db" "$taxlevels" "$seed" "$allow_multiple" "$try_rc" "$workdir"; then
         echo "ERROR: dada2_add_species.R failed on chunk $i ($rds)" >&2
         exit 1
     fi

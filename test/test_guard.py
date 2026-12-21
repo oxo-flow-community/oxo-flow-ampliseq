@@ -162,5 +162,209 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(failed.returncode, 1, failed.stderr + failed.stdout)
 
 
+import re
+
+import rule_harness as harness
+
+
+def _script_graph():
+    """Return (script basenames, dependency map) from scripts/."""
+    scripts_dir = os.path.join(REPO, "scripts")
+    names = {n for n in os.listdir(scripts_dir)
+             if os.path.isfile(os.path.join(scripts_dir, n))}
+    deps = {}
+    for fn in names:
+        with open(os.path.join(scripts_dir, fn), errors="replace") as handle:
+            body = handle.read()
+        d = set()
+        for line in body.splitlines():
+            if line.strip().startswith("#"):
+                continue
+            # Catch sibling script references in any form:
+            # scripts/foo.R, $SCRIPT_DIR/foo.R, "foo.R" (R source()).
+            for m in re.findall(
+                    r"([A-Za-z0-9_.\-]+\.(?:R|r|py|sh))", line):
+                if m in names and m != fn:
+                    d.add(m)
+        deps[fn] = sorted(d)
+    return names, deps
+
+
+def _script_closure(shell, names, deps):
+    refs = set()
+    for line in shell.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        refs.update(re.findall(r"scripts/([A-Za-z0-9_.\-]+)", line))
+    refs &= names
+    out = set()
+    stack = list(refs)
+    while stack:
+        x = stack.pop()
+        if x in out:
+            continue
+        out.add(x)
+        stack.extend(deps.get(x, ()))
+    return out
+
+
+class StrictShellGuardTests(unittest.TestCase):
+    """Static guard: every rule shell is strict and scratch-safe."""
+
+    def offenders(self, rules):
+        bad = []
+        names, deps = _script_graph()
+        for name, rule in sorted(rules.items()):
+            shell = rule["shell"]
+            lines = [line.strip() for line in shell.splitlines()
+                     if line.strip() and not line.strip().startswith("#")]
+            if not lines or lines[0] != "set -euo pipefail":
+                bad.append("strict:" + name)
+            if re.search(r'\$ROOT/\{input\[', shell) or re.search(
+                    r'\$ROOT/\{config\.', shell):
+                bad.append("root-prefixed-input:" + name)
+            if "resolve_input_path" in shell and \
+                    '. "$ROOT/scripts/resolve_input_path.sh"' not in shell:
+                bad.append("missing-resolver-source:" + name)
+            declared_inputs = set(rule.get("input", []))
+            for ref in sorted(_script_closure(shell, names, deps)):
+                if "scripts/" + ref not in declared_inputs:
+                    bad.append("unlinked-script:%s:%s" % (name, ref))
+            if "work/" in shell and "trap " not in shell:
+                bad.append("no-trap:" + name)
+            if "mktemp" in shell and "trap " not in shell:
+                bad.append("no-trap:" + name)
+            if "work/" in shell and "mktemp" not in shell:
+                cleared = bool(re.search(
+                    r"rm -rf[^\n]*(?:work/|\$WRK|\$WORK|\$ROOT/work/)", shell))
+                if not cleared and "run_chunked_taxonomy.sh" in shell:
+                    cleared = True
+                if not cleared:
+                    cleared = bool(re.search(r"rm -f[^\n]*work/", shell))
+                if not cleared:
+                    bad.append("scratch:" + name)
+            if re.search(r"\$\(\s*ls\b[^)]*\|", shell):
+                bad.append("ls-pipe:" + name)
+        return bad
+
+    def test_all_rules_strict_and_scratch_safe(self):
+        rules = harness.load_rules()
+        self.assertGreaterEqual(len(rules), 100)
+        self.assertEqual(self.offenders(rules), [])
+
+    def test_mutation_missing_strict_mode_is_detected(self):
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        self.assertIn("set -euo pipefail", text)
+        mutated = text.replace("set -euo pipefail", "", 1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertTrue(any(item.startswith("strict:")
+                            for item in self.offenders(rules)))
+
+    def test_mutation_uncleared_work_scratch_is_detected(self):
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = 'SCRATCH=$(mktemp -d "$ROOT/work/.pplace_clustalo_align.XXXXXX")'
+        self.assertIn(needle, text)
+        mutated = text.replace(
+            needle, 'SCRATCH="$ROOT/work/pplace_clustalo_align"', 1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertIn("scratch:pplace_clustalo_align", self.offenders(rules))
+
+    def test_mutation_command_substitution_pipeline_is_detected(self):
+        # Restore the baseline A1 `ls | tr` glob construction in the real
+        # dada2_merge shell and confirm the guard flags that rule.
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = 'if [ "{config.merge_runs}" = "true" ]; then'
+        self.assertIn(needle, text)
+        mutated = text.replace(
+            needle,
+            'x="$(ls results/dada2/*.stats.tsv | tr \'\\n\' \' \')"\n' + needle,
+            1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertIn("ls-pipe:dada2_merge", self.offenders(rules))
+
+    def test_mutation_root_prefixed_input_is_detected(self):
+        # Restore the review D1 old `"$ROOT/{input[N]}"` copy in a real
+        # hardened rule; the guard must flag that rule.
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = '"$(resolve_input_path "{input[1]}")" "$SCRATCH/refseq.fasta"'
+        self.assertIn(needle, text)
+        mutated = text.replace(
+            needle, '"$ROOT/{input[1]}" "$SCRATCH/refseq.fasta"', 1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertIn("root-prefixed-input:pplace_clustalo_align",
+                      self.offenders(rules))
+
+    def test_mutation_missing_resolver_source_is_detected(self):
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = '. "$ROOT/scripts/resolve_input_path.sh"\n'
+        self.assertIn(needle, text)
+        mutated = text.replace(needle, "", 1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertTrue(any(
+            item.startswith("missing-resolver-source:")
+            for item in self.offenders(rules)))
+
+    def test_mutation_missing_script_input_is_detected(self):
+        # Removing a resolver script from a rule's declared inputs breaks the
+        # engine's --workdir source linking; the guard must flag it.
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = ('input = ["results/dada2/ASV_seqs.fasta", '
+                  '"{config.pplace_aln}", "scripts/resolve_input_path.sh"]')
+        self.assertIn(needle, text)
+        mutated = text.replace(
+            needle,
+            'input = ["results/dada2/ASV_seqs.fasta", "{config.pplace_aln}"]',
+            1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertIn(
+            "unlinked-script:pplace_clustalo_align:resolve_input_path.sh",
+            self.offenders(rules))
+
+    def test_mutation_missing_transitive_script_input_is_detected(self):
+        # run_chunked_taxonomy.sh invokes dada2_assign_taxonomy.R and
+        # dada2_add_species.R cwd-relatively.  Dropping the nested script
+        # from dada2_taxonomy's inputs must be flagged even though the rule
+        # shell only names run_chunked_taxonomy.sh.
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = ('    "scripts/dada2_add_species.R",\n'
+                  '    "scripts/dada2_assign_taxonomy.R",\n'
+                  '    "scripts/run_chunked_taxonomy.sh",\n')
+        self.assertIn(needle, text)
+        mutated = text.replace(
+            needle,
+            '    "scripts/dada2_add_species.R",\n'
+            '    "scripts/run_chunked_taxonomy.sh",\n',
+            1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertIn(
+            "unlinked-script:dada2_taxonomy:dada2_assign_taxonomy.R",
+            self.offenders(rules))
+
+    def test_mutation_missing_exit_trap_is_detected(self):
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = "trap cleanup EXIT\n"
+        self.assertIn(needle, text)
+        mutated = text.replace(needle, "", 1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertTrue(any(
+            item.startswith("no-trap:") for item in self.offenders(rules)))
+
+
 if __name__ == "__main__":
     unittest.main()

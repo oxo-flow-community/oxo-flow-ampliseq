@@ -117,6 +117,9 @@ echo "==> engine plan matrix (readthrough/QIIME2/skip flags)"
 OXO="$OXO" "$PY" test/test_engine_plan.py
 OXO="$OXO" "$PY" test/test_engine_runtime.py
 
+echo "==> engine path contracts (preflight boundary + --workdir linking)"
+OXO="$OXO" "$PY" test/test_engine_paths.py
+
 echo "==> executed behavior tests (scripts + rule shells)"
 "$PY" test/test_behavior.py
 "$PY" test/test_audit_fixes.py

@@ -166,6 +166,8 @@ def load_rules(text=None):
 def _scalar(value):
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        return ",".join(str(v) for v in value)
     return str(value)
 
 
@@ -243,6 +245,10 @@ def new_workspace():
 def create_inputs(root, paths, contents=None):
     contents = contents or {}
     for path in paths:
+        if path.startswith("~"):
+            # Tilde config inputs are created explicitly by the test under
+            # its HOME; never materialize a literal "~" directory in root.
+            continue
         full = os.path.join(root, path)
         if os.path.exists(full):
             continue
@@ -393,6 +399,8 @@ script = args[0] if args else ""
 rest = args[1:]
 log("Rscript " + " ".join(args))
 fail_if("Rscript " + " ".join(args))
+if os.environ.get("STUB_NO_OUTPUT") == "1":
+    sys.exit(0)
 if script != "-" and not os.path.exists(script):
     sys.stderr.write("stub Rscript: missing script: " + script + "\n")
     sys.exit(1)
@@ -468,8 +476,102 @@ elif base == "filter_len.R":
     touch("stats.len.tsv", "lenfilter_input\tlenfilter_output\tsample\n1\t1\tS1\n")
 elif base in ("phyloseq.R", "treesummarizedexperiment.R"):
     prefix = rest[0] if rest else "out"
+    for p in rest[1:4]:
+        if not os.path.exists(p) or os.path.getsize(p) == 0:
+            sys.stderr.write("stub %s: missing input: %s\n" % (base, p))
+            sys.exit(1)
+    with open(rest[3]) as fh:
+        mlines = fh.read().strip().splitlines()
+        log("stub-input %s metadata=%s" % (base, mlines[0] if mlines else ""))
     suffix = "_phyloseq.rds" if base == "phyloseq.R" else "_TreeSummarizedExperiment.rds"
     touch(prefix + suffix, "STUB-RDS\n")
+elif base == "dada2_quality.R":
+    if len(rest) < 6:
+        sys.stderr.write("stub dada2_quality: expected >= 6 args\n"); sys.exit(2)
+    prefix, qc_dir, svg_dir, args_dir, tsv_dir = rest[:5]
+    touch(os.path.join(qc_dir, prefix + "_qual_stats.pdf"), "PDF\n")
+    touch(os.path.join(svg_dir, prefix + "_qual_stats.svg"), "<svg/>\n")
+    touch(os.path.join(tsv_dir, prefix + "_qual_stats.tsv"), "cycle\tscore\n")
+    touch(os.path.join(args_dir, prefix + "_plotQualityProfile.args.txt"),
+          "plotQualityProfile\t" + rest[5] + "\nmax_files\t1\n")
+elif base == "dada2_learn_errors.R":
+    if len(rest) < 9:
+        sys.stderr.write("stub dada2_learn_errors: expected >= 9 args\n"); sys.exit(2)
+    prefix, rds_dir, qc_dir, svg_dir, args_dir, log_dir = rest[:6]
+    touch(os.path.join(rds_dir, prefix + "_1.err.rds"), "STUB-RDS\n")
+    touch(os.path.join(rds_dir, prefix + "_2.err.rds"), "STUB-RDS\n")
+    touch(os.path.join(qc_dir, prefix + "_1.err.pdf"), "PDF\n")
+    touch(os.path.join(qc_dir, prefix + "_2.err.pdf"), "PDF\n")
+    touch(os.path.join(svg_dir, prefix + "_1.err.svg"), "<svg/>\n")
+    touch(os.path.join(svg_dir, prefix + "_2.err.svg"), "<svg/>\n")
+    touch(os.path.join(qc_dir, prefix + "_1.err.convergence.txt"), "converged\n")
+    touch(os.path.join(qc_dir, prefix + "_2.err.convergence.txt"), "converged\n")
+    touch(os.path.join(log_dir, prefix + ".err.log"), "learnErrors log\n")
+    touch(os.path.join(args_dir, "learnErrors.args.txt"), "learnErrors\n")
+elif base == "dada2_remove_chimera.R":
+    if len(rest) != 5:
+        sys.stderr.write("stub dada2_remove_chimera: expected 5 args\n"); sys.exit(2)
+    if not os.path.exists(rest[0]):
+        sys.stderr.write("stub dada2_remove_chimera: missing input: " + rest[0] + "\n")
+        sys.exit(1)
+    touch(rest[1], "STUB-RDS\n")
+    touch(rest[2], "removeBimeraDenovo\tmethod=\"consensus\"\n")
+elif base == "dada2_track_stats.R":
+    if len(rest) < 2:
+        sys.stderr.write("stub dada2_track_stats: expected >= 2 args\n"); sys.exit(2)
+    for p in rest[2:]:
+        if not os.path.exists(p):
+            sys.stderr.write("stub dada2_track_stats: missing input: " + p + "\n")
+            sys.exit(1)
+    touch(rest[1], "DADA2_input\tfiltered\nS1\t1\n")
+elif base == "merge_stats.R":
+    if len(rest) != 3:
+        sys.stderr.write("stub merge_stats: expected 3 args\n"); sys.exit(2)
+    for p in rest[:2]:
+        if not os.path.exists(p):
+            sys.stderr.write("stub merge_stats: missing input: " + p + "\n")
+            sys.exit(1)
+    touch(rest[2], "sample\tpairs\nS1\t1\n")
+elif base == "dada2_merge.R":
+    if len(rest) < 3:
+        sys.stderr.write("stub dada2_merge: expected 3 args\n"); sys.exit(2)
+    stats_files = rest[0].split()
+    asv_files = rest[1].split()
+    outdir = rest[2]
+    if not stats_files or not asv_files:
+        sys.stderr.write("stub dada2_merge: empty file list\n"); sys.exit(2)
+    for p in stats_files + asv_files:
+        if not os.path.exists(p):
+            sys.stderr.write("stub dada2_merge: missing input " + p + "\n"); sys.exit(1)
+    touch(os.path.join(outdir, "DADA2_stats.tsv"), "DADA2_stats\n")
+    touch(os.path.join(outdir, "DADA2_table.tsv"), "DADA2_table\n")
+    touch(os.path.join(outdir, "ASV_table.tsv"), "ASV_table\n")
+    touch(os.path.join(outdir, "ASV_seqs.fasta"), ">ASV_1\nACGT\n")
+    touch(os.path.join(outdir, "DADA2_table.rds"), "STUB-RDS\n")
+elif base == "sbdiexport.R":
+    for p in rest[3:6]:
+        if not os.path.exists(p) or os.path.getsize(p) == 0:
+            sys.stderr.write("stub sbdiexport: missing input: %s\n" % p)
+            sys.exit(1)
+    with open(rest[5]) as fh:
+        mlines = fh.read().strip().splitlines()
+        log("stub-input sbdiexport metadata=%s" % (mlines[0] if mlines else ""))
+    for fn in ("event.tsv", "dna.tsv", "emof.tsv", "asv-table.tsv"):
+        touch(fn, fn + "\n")
+elif base == "sbdiexportreannotate.R":
+    touch("annotation.tsv", "annotation\n")
+elif base == "format_pplacetax.R":
+    prefix = rest[0] if rest else "user_tree"
+    touch(prefix + ".taxonomy.per_query_unique.tsv", "name\ttaxopath\n")
+    touch(prefix + ".taxonomy.tsv", "ASV_ID\ttaxonomy\n")
+elif base == "format_taxresults_kraken2.R":
+    if len(rest) != 4:
+        sys.stderr.write("stub kraken2 format: expected 4 args, got %d\n" % len(rest))
+        sys.exit(2)
+    prefix = rest[0]
+    for suffix in (".kraken2.keys.tsv", ".kraken2.complete.tsv",
+                   ".kraken2.tsv", ".kraken2.into-qiime2.tsv"):
+        touch(prefix + suffix, "STUB " + suffix + "\n")
 elif base == "add_full_sequence_to_taxfile.R":
     if len(rest) < 3:
         sys.stderr.write("stub add_full_sequence: expected 3 args\n")
@@ -529,6 +631,17 @@ elif base == "revcomp.py":
     sys.stdout.write("".join(comp.get(b, "X") for b in seq.upper()[::-1]))
 elif base == "trunclen.py":
     sys.stdout.write("123")
+elif base == "cutadapt_summary.py":
+    sys.stdout.write("sample\tpairs\nS1\t1\n")
+elif base == "reformat_tax_for_phyloseq.py":
+    out = args[2] if len(args) > 2 else "reformat_tax.tsv"
+    touch(out, "name\tKingdom\nASV_1\tk__Fungi\n")
+elif base == "convert_sintax_output.py":
+    out = args[args.index("-o") + 1] if "-o" in args else "sintax_format.tsv"
+    touch(out, "ASV_ID\tKingdom\tconfidence\tsequence\nASV_1\tk__Fungi\t\tACGT\n")
+elif base == "convert_vsearch_lca_output.py":
+    out = args[args.index("-o") + 1] if "-o" in args else "vsearch_lca_format.tsv"
+    touch(out, "ASV_ID\tKingdom\tconfidence\tsequence\nASV_1\tk__Fungi\t\tACGT\n")
 else:
     sys.stderr.write("stub python3 unknown script: " + script + "\n")
     sys.exit(2)
@@ -603,6 +716,227 @@ touch("multiqc_report.html", "<html>STUB</html>\n")
 sys.exit(0)
 '''
 
+STUB_FASTQC = STUB_COMMON + r'''
+args = sys.argv[1:]
+log("fastqc " + " ".join(args))
+fail_if("fastqc " + " ".join(args))
+outdir = "."
+files = []
+i = 0
+while i < len(args):
+    if args[i] == "-o" and i + 1 < len(args):
+        outdir = args[i + 1]; i += 2; continue
+    if args[i].startswith("-"):
+        i += 1; continue
+    files.append(args[i]); i += 1
+for f in files:
+    stem = os.path.basename(f)
+    for suffix in (".fastq.gz", ".fq.gz"):
+        if stem.endswith(suffix):
+            stem = stem[:-len(suffix)]
+    touch(os.path.join(outdir, stem + "_fastqc.html"), "<html>FASTQC</html>\n")
+    touch(os.path.join(outdir, stem + "_fastqc.zip"), "ZIP\n")
+sys.exit(0)
+'''
+
+STUB_ITSX = STUB_COMMON + r'''
+args = sys.argv[1:]
+log("ITSx " + " ".join(args))
+fail_if("ITSx " + " ".join(args))
+if os.environ.get("STUB_NO_OUTPUT") == "1":
+    sys.exit(0)
+prefix = None
+save = "none"
+partial = None
+i = 0
+while i < len(args):
+    if args[i] == "-o" and i + 1 < len(args):
+        prefix = args[i + 1]; i += 2; continue
+    if args[i] == "--save_regions" and i + 1 < len(args):
+        save = args[i + 1]; i += 2; continue
+    if args[i] == "--partial" and i + 1 < len(args):
+        partial = args[i + 1]; i += 2; continue
+    i += 1
+if not prefix:
+    sys.stderr.write("stub ITSx: missing -o\n"); sys.exit(2)
+for reg in ("full", "ITS1", "ITS2"):
+    if save == "none" or save == reg or reg == "full" or save == "all":
+        touch(prefix + "." + reg + ".fasta",
+              ">ASV_1\nSTUB-ITSX region=%s partial=0\nACGT\n" % reg)
+if partial is not None:
+    for reg in ("full", "ITS1", "ITS2"):
+        if reg == "full":
+            fname = prefix + ".full_and_partial.fasta"
+        else:
+            fname = prefix + "." + reg + ".full_and_partial.fasta"
+        touch(fname, ">ASV_1\nSTUB-ITSX region=%s partial=%s\nACGT\n"
+              % (reg, partial))
+touch(prefix + ".summary.txt", "ITSx summary\n")
+sys.exit(0)
+'''
+
+STUB_ITSXRUST = STUB_COMMON + r'''
+args = sys.argv[1:]
+log("itsxrust " + " ".join(args))
+fail_if("itsxrust " + " ".join(args))
+if os.environ.get("STUB_NO_OUTPUT") == "1":
+    sys.exit(0)
+prefix = None
+qc = None
+i = 0
+while i < len(args):
+    if args[i] == "--output" and i + 1 < len(args):
+        prefix = args[i + 1]; i += 2; continue
+    if args[i] == "--qc-json" and i + 1 < len(args):
+        qc = args[i + 1]; i += 2; continue
+    i += 1
+if not prefix:
+    sys.stderr.write("stub itsxrust: missing --output\n"); sys.exit(2)
+touch(prefix + ".full.fasta", ">seq1|full:1-4\nFULLSEQ\n")
+touch(prefix + ".its1.fasta", ">seq1|its1:1-4\nITS1SEQ\n")
+touch(prefix + ".its2.fasta", ">seq1|its2:1-4\nITS2SEQ\n")
+if qc and os.environ.get("STUB_ITSXRUST_NO_QC") != "1":
+    touch(qc, "{\"total_reads\":5,\"kept\":4,\"skipped\":1}\n")
+sys.exit(0)
+'''
+
+STUB_GAPPA = STUB_COMMON + r'''
+args = sys.argv[1:]
+log("gappa " + " ".join(args))
+fail_if("gappa " + " ".join(args))
+if len(args) >= 2 and args[0] == "examine":
+    cmd = args[1]
+    prefix = None
+    for i, a in enumerate(args):
+        if a == "--file-prefix" and i + 1 < len(args):
+            prefix = args[i + 1]
+    if not prefix:
+        sys.stderr.write("stub gappa: missing --file-prefix\n"); sys.exit(2)
+    if cmd == "graft":
+        touch(prefix + "newick", "(A,B);\n")
+    elif cmd == "assign":
+        for suffix in ("taxonomy.profile.tsv", "taxonomy.labelled_tree.newick",
+                       "taxonomy.per_query.tsv", "taxonomy.krona.profile",
+                       "taxonomy.sativa.tsv"):
+            touch(prefix + suffix, "GAPPA " + suffix + "\n")
+    elif cmd == "heat-tree":
+        touch(prefix + "newick", "(A,B);\n")
+        touch("heattree.log", "  At node1 colour=#ff0000\n  At node2 colour=#00ff00\n")
+    else:
+        sys.stderr.write("stub gappa: unknown examine op " + cmd + "\n"); sys.exit(2)
+    sys.exit(0)
+sys.stderr.write("stub gappa: unsupported args\n"); sys.exit(2)
+'''
+
+STUB_EPANG = STUB_COMMON + r'''
+args = sys.argv[1:]
+log("epa-ng " + " ".join(args))
+fail_if("epa-ng " + " ".join(args))
+if "--split" in args:
+    touch("query.fasta", ">q\nACGT\n")
+    touch("reference.fasta", ">r\nACGT\n")
+else:
+    touch("epa_result.jplace", "{\"placements\": []}\n")
+    touch("epa_info.log", "epa-ng info\n")
+sys.exit(0)
+'''
+
+STUB_CLUSTALO = STUB_COMMON + r'''
+args = sys.argv[1:]
+log("clustalo " + " ".join(args))
+fail_if("clustalo " + " ".join(args))
+out = None
+for i, a in enumerate(args):
+    if a == "-o" and i + 1 < len(args):
+        out = args[i + 1]
+if not out:
+    sys.stderr.write("stub clustalo: missing -o\n"); sys.exit(2)
+touch(out, ">q\nACGT\n")
+sys.exit(0)
+'''
+
+STUB_PICRUST = STUB_COMMON + r'''
+args = sys.argv[1:]
+log("picrust2_pipeline.py " + " ".join(args))
+fail_if("picrust2_pipeline.py " + " ".join(args))
+out = None
+for i, a in enumerate(args):
+    if a == "-o" and i + 1 < len(args):
+        out = args[i + 1]
+if not out:
+    sys.stderr.write("stub picrust: missing -o\n"); sys.exit(2)
+for d in ("EC_metagenome_out", "KO_metagenome_out", "pathways_out"):
+    pathlib.Path(os.path.join(out, d)).mkdir(parents=True, exist_ok=True)
+touch(os.path.join(out, "EC_metagenome_out", "pred_metagenome_unstrat.tsv.gz"), "EC\n")
+touch(os.path.join(out, "KO_metagenome_out", "pred_metagenome_unstrat.tsv.gz"), "KO\n")
+touch(os.path.join(out, "pathways_out", "path_abun_unstrat.tsv.gz"), "METACYC\n")
+sys.exit(0)
+'''
+
+STUB_ADDDESC = STUB_COMMON + r'''
+args = sys.argv[1:]
+log("add_descriptions.py " + " ".join(args))
+fail_if("add_descriptions.py " + " ".join(args))
+inp = None
+out = None
+for i, a in enumerate(args):
+    if a == "-i" and i + 1 < len(args):
+        inp = args[i + 1]
+    if a == "-o" and i + 1 < len(args):
+        out = args[i + 1]
+if inp and not os.path.exists(inp):
+    sys.stderr.write("stub add_descriptions: missing input " + inp + "\n"); sys.exit(1)
+if out:
+    touch(out, "desc\n")
+sys.exit(0)
+'''
+
+STUB_KRAKEN2 = STUB_COMMON + r'''
+args = sys.argv[1:]
+log("kraken2 " + " ".join(args))
+fail_if("kraken2 " + " ".join(args))
+report = None
+out = None
+for i, a in enumerate(args):
+    if a == "--report" and i + 1 < len(args):
+        report = args[i + 1]
+    if a == "--output" and i + 1 < len(args):
+        out = args[i + 1]
+if not report or not out:
+    sys.stderr.write("stub kraken2: missing --report/--output\n"); sys.exit(2)
+touch(report, "100\t1\t1\tS\t1\tstub\n")
+touch(out, "C\tASV_1\t1\t4\tS:1\n")
+sys.exit(0)
+'''
+
+STUB_VSEARCH = STUB_COMMON + r'''
+args = sys.argv[1:]
+log("vsearch " + " ".join(args))
+fail_if("vsearch " + " ".join(args))
+tab = None
+lca = None
+blast = None
+for i, a in enumerate(args):
+    if a == "--tabbedout" and i + 1 < len(args):
+        tab = args[i + 1]
+    if a == "--lcaout" and i + 1 < len(args):
+        lca = args[i + 1]
+    if a == "--blast6out" and i + 1 < len(args):
+        blast = args[i + 1]
+if "--sintax" in args:
+    if not tab:
+        sys.stderr.write("stub vsearch: missing --tabbedout\n"); sys.exit(2)
+    touch(tab, "ASV_1\tk__Fungi,99.0,100.0,\n")
+elif "--usearch_global" in args:
+    if not lca or not blast:
+        sys.stderr.write("stub vsearch: missing --lcaout/--blast6out\n"); sys.exit(2)
+    touch(lca, "ASV_1\tk__Fungi,99.0,100.0,\n")
+    touch(blast, "ASV_1\tref1\t99.0\t4\t0\t0\t0\t0\t4\t4\n")
+else:
+    sys.stderr.write("stub vsearch: unsupported mode\n"); sys.exit(2)
+sys.exit(0)
+'''
+
 STUBS = {
     "qiime": STUB_QIIME,
     "biom": STUB_BIOM,
@@ -612,6 +946,16 @@ STUBS = {
     "curl": STUB_CURL,
     "unzip": STUB_UNZIP,
     "multiqc": STUB_MULTIQC,
+    "fastqc": STUB_FASTQC,
+    "ITSx": STUB_ITSX,
+    "itsxrust": STUB_ITSXRUST,
+    "gappa": STUB_GAPPA,
+    "epa-ng": STUB_EPANG,
+    "clustalo": STUB_CLUSTALO,
+    "picrust2_pipeline.py": STUB_PICRUST,
+    "add_descriptions.py": STUB_ADDDESC,
+    "kraken2": STUB_KRAKEN2,
+    "vsearch": STUB_VSEARCH,
 }
 
 
