@@ -1144,7 +1144,16 @@ class RuleShellTests(unittest.TestCase):
             return "~/refs/%s.dat" % label, {}, {"HOME": tmp}
         raise ValueError(form)
 
-    def test_path_inputs_relative_absolute_and_tilde(self):
+    def test_shell_input_path_resolution_relative_absolute_tilde(self):
+        """Shell-level path resolver tests (relative/absolute/tilde).
+
+        This harness renders and executes rule shells directly and bypasses
+        oxo-flow's missing-input preflight, which does not expand '~' in
+        declared rule inputs.  The real-engine contract is asserted in
+        test/test_engine_paths.py: relative and absolute declared config
+        inputs execute end-to-end; tilde is rejected by engine preflight for
+        declared inputs and only works for shell-only config paths.
+        """
         pplace_gz = {
             "intermediates/pplace/ASV.aln.fa.gz": gzip.compress(b">q\nACGT\n"),
             "intermediates/pplace/split.query.fasta.gz":
@@ -1284,6 +1293,7 @@ class RuleShellTests(unittest.TestCase):
         self.assertIn("unsupported tilde path", err)
 
     def test_mutation_old_root_prefix_and_missing_resolver_fail(self):
+        """Mutation checks for the shell-level resolver contract."""
         rule = self.rules["pplace_clustalo_align"]
         for form in ("absolute", "tilde"):
             with self.subTest(form=form):

@@ -392,6 +392,12 @@ class Qiime2SidleShellTests(unittest.TestCase):
                 "%s_table.filtered.qza" % region)))
 
     def test_sidle_tablerecon_metadata_absolute_and_tilde_paths(self):
+        """Shell-level metadata path resolver checks for sidle_tablerecon.
+
+        metadata_file is consumed in-shell by sidle_tablerecon (not declared
+        in its input); rules that declare metadata_file as an input are
+        covered by the engine preflight contract in test_engine_paths.py.
+        """
         for form in ("absolute", "tilde"):
             with self.subTest(form=form):
                 tmp = tempfile.mkdtemp(prefix="oxo-sidle-meta-%s-" % form)
@@ -422,22 +428,24 @@ class Qiime2SidleShellTests(unittest.TestCase):
                                   res["log"])
 
     def test_sidle_reference_paths_absolute_and_tilde(self):
-        for form in ("absolute", "tilde"):
+        """sidle_ref_tax_custom (declared input) must be relative/absolute;
+        shell-only sidle_ref_seq_custom/aln_custom also support tilde."""
+        for form in ("relative", "absolute"):
             with self.subTest(form=form):
                 tmp = tempfile.mkdtemp(prefix="oxo-sidle-ref-%s-" % form)
                 self.addCleanup(shutil.rmtree, tmp, True)
-                base = os.path.join(tmp, "refs")
-                os.makedirs(base)
-                for name in ("db_taxonomy.txt", "db_sequences.fasta",
-                             "db_aligned.fasta"):
-                    with open(os.path.join(base, name), "w") as fh:
-                        fh.write("REF-%s\n" % name)
                 if form == "absolute":
+                    base = os.path.join(tmp, "refs")
+                    os.makedirs(base)
+                    for name in ("db_taxonomy.txt", "db_sequences.fasta",
+                                 "db_aligned.fasta"):
+                        with open(os.path.join(base, name), "w") as fh:
+                            fh.write("REF-%s\n" % name)
                     prefix = base + os.sep
                     extra = {}
                 else:
-                    prefix = "~/refs/"
-                    extra = {"HOME": tmp}
+                    prefix = "test/fixtures/sidle/"
+                    extra = {}
                 cfg = self.sidle_config()
                 cfg.update(
                     sidle_ref_tax_custom=prefix + "db_taxonomy.txt",
@@ -453,6 +461,31 @@ class Qiime2SidleShellTests(unittest.TestCase):
                                     workspace_files=ws, extra_env=extra)
                 self.assertEqual(res["rc"], 0, res["err"])
                 self.assert_outputs(res)
+
+        # shell-only tilde config paths with an absolute declared tax input
+        tmp = tempfile.mkdtemp(prefix="oxo-sidle-ref-tilde-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        base = os.path.join(tmp, "refs")
+        os.makedirs(base)
+        for name in ("db_taxonomy.txt", "db_sequences.fasta",
+                     "db_aligned.fasta"):
+            with open(os.path.join(base, name), "w") as fh:
+                fh.write("REF-%s\n" % name)
+        cfg = self.sidle_config()
+        cfg.update(
+            sidle_ref_tax_custom=os.path.join(base, "db_taxonomy.txt"),
+            sidle_ref_seq_custom="~/refs/db_sequences.fasta",
+            sidle_ref_aln_custom="~/refs/db_aligned.fasta",
+        )
+        ws = {"fixtures/ref_tree.qza": "TREE-QZA\n"}
+        res = self.run_rule("sidle_db_prep", cfg=cfg, workspace_files=ws,
+                            extra_env={"HOME": tmp})
+        self.assertEqual(res["rc"], 0, res["err"])
+        self.assert_outputs(res)
+        res = self.run_rule("sidle_indbaligned", cfg=cfg,
+                            workspace_files=ws, extra_env={"HOME": tmp})
+        self.assertEqual(res["rc"], 0, res["err"])
+        self.assert_outputs(res)
 
     def test_qiime2_sidle_shell_contracts(self):
         for name, rule in sorted(self.rules.items()):

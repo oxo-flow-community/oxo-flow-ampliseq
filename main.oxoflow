@@ -212,7 +212,7 @@ memory = "1G"
 [[rules]]
 name = "rename_raw_data_files"
 description = "Rename raw data files to consistent _1/_2.fastq.gz soft-link names"
-input = ["{config.raw_dir}/{sample}_R1.fastq.gz", "{config.raw_dir}/{sample}_R2.fastq.gz"]
+input = ["{config.raw_dir}/{sample}_R1.fastq.gz", "{config.raw_dir}/{sample}_R2.fastq.gz", "scripts/resolve_input_path.sh"]
 output = ["intermediates/renamed/{sample}_1.fastq.gz", "intermediates/renamed/{sample}_2.fastq.gz"]
 shell = '''
 set -euo pipefail
@@ -311,7 +311,7 @@ memory = "3G"
 [[rules]]
 name = "cutadapt"
 description = "Primer trimming with cutadapt on renamed reads"
-input = ["intermediates/renamed/{sample}_1.fastq.gz", "intermediates/renamed/{sample}_2.fastq.gz"]
+input = ["intermediates/renamed/{sample}_1.fastq.gz", "intermediates/renamed/{sample}_2.fastq.gz", "scripts/revcomp.py"]
 output = [
     "intermediates/cutadapt/{sample}.trimmed_1.trim.fastq.gz",
     "intermediates/cutadapt/{sample}.trimmed_2.trim.fastq.gz",
@@ -388,7 +388,7 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-python3 "$ROOT/scripts/cutadapt_summary.py" paired_end {input} > "$ROOT/{output[0]}.tmp.$$"
+python3 scripts/cutadapt_summary.py paired_end {input} > "$ROOT/{output[0]}.tmp.$$"
 [ -s "$ROOT/{output[0]}.tmp.$$" ] || { echo "ERROR: cutadapt_summary produced empty output" >&2; exit 1; }
 mv -f "$ROOT/{output[0]}.tmp.$$" "$ROOT/{output[0]}"
 PUBLISH_OK=1
@@ -470,7 +470,7 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript "$ROOT/scripts/dada2_quality.R" FW results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
+Rscript scripts/dada2_quality.R FW results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_fw did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -510,7 +510,7 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript "$ROOT/scripts/dada2_quality.R" RV results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
+Rscript scripts/dada2_quality.R RV results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_rv did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -658,7 +658,7 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript "$ROOT/scripts/dada2_quality.R" FW_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
+Rscript scripts/dada2_quality.R FW_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_fw_preprocessed did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -698,7 +698,7 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript "$ROOT/scripts/dada2_quality.R" RV_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
+Rscript scripts/dada2_quality.R RV_preprocessed results/dada2/QC results/dada2/QC/svg results/dada2/args intermediates/dada2/QC ', n = 5e+04, aggregate = TRUE' {input}
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_quality_rv_preprocessed did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -749,7 +749,7 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript "$ROOT/scripts/dada2_learn_errors.R" {config.run_id} intermediates/dada2 results/dada2/QC results/dada2/QC/svg results/dada2/args results/dada2/log {config.seed} {threads} {config.quality_type} {input}
+Rscript scripts/dada2_learn_errors.R {config.run_id} intermediates/dada2 results/dada2/QC results/dada2/QC/svg results/dada2/args results/dada2/log {config.seed} {threads} {config.quality_type} {input}
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_err did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -832,7 +832,7 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript "$ROOT/scripts/dada2_remove_chimera.R" {input[0]} {output[0]} {output[1]} {threads} {config.samples_list}
+Rscript scripts/dada2_remove_chimera.R {input[0]} {output[0]} {output[1]} {threads} {config.samples_list}
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_rmchimera did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -877,7 +877,7 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript "$ROOT/scripts/dada2_track_stats.R" {config.run_id} {output[0]} {input}
+Rscript scripts/dada2_track_stats.R {config.run_id} {output[0]} {input}
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_stats did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -930,11 +930,11 @@ if [ "{config.merge_runs}" = "true" ]; then
     for f in intermediates/dada2/*.ASVtable.rds; do asv_files+=("$f"); done
     [ "${#stats_files[@]}" -gt 0 ] || { echo "ERROR: merge_runs=true but no results/dada2/*.stats.tsv files matched" >&2; exit 1; }
     [ "${#asv_files[@]}" -gt 0 ] || { echo "ERROR: merge_runs=true but no intermediates/dada2/*.ASVtable.rds files matched" >&2; exit 1; }
-    Rscript "$ROOT/scripts/dada2_merge.R" "${stats_files[*]}" "${asv_files[*]}" "$ROOT/results/dada2"
+    Rscript scripts/dada2_merge.R "${stats_files[*]}" "${asv_files[*]}" "$ROOT/results/dada2"
 else
     [ -s "{input[0]}" ] || { echo "ERROR: missing or empty stats input: {input[0]}" >&2; exit 1; }
     [ -s "{input[1]}" ] || { echo "ERROR: missing or empty ASV table input: {input[1]}" >&2; exit 1; }
-    Rscript "$ROOT/scripts/dada2_merge.R" "{input[0]}" "{input[1]}" "$ROOT/results/dada2"
+    Rscript scripts/dada2_merge.R "{input[0]}" "{input[1]}" "$ROOT/results/dada2"
 fi
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: dada2_merge did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
@@ -960,7 +960,7 @@ memory = "3G"
 name = "itsx_cutasv"
 description = "Cut ITS region from ASV sequences with ITSx"
 when = "config.cut_its != \"none\" && config.its_extractor == \"itsx\""
-input = ["results/dada2/ASV_seqs.fasta"]
+input = ["results/dada2/ASV_seqs.fasta", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/itsx/ASV_ITS_seqs.fasta",
     "results/itsx/ASV_ITS_seqs.summary.txt",
@@ -1026,7 +1026,7 @@ memory = "6G"
 name = "itsxrust_cutasv"
 description = "Cut ITS region from ASV sequences with ITSxRust"
 when = "config.cut_its != \"none\" && config.its_extractor == \"itsxrust\""
-input = ["results/dada2/ASV_seqs.fasta"]
+input = ["results/dada2/ASV_seqs.fasta", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/itsx/ASV_ITS_seqs.fasta",
     "results/itsx/ASV_ITS_seqs.summary.txt",
@@ -1100,7 +1100,7 @@ memory = "6G"
 name = "filter_len_itsx"
 description = "Length-filter ITS-cut ASV sequences (50 bp minimum) and table"
 when = "config.cut_its != \"none\""
-input = ["intermediates/itsx/ASV_ITS_seqs.fasta", "results/dada2/ASV_table.tsv"]
+input = ["intermediates/itsx/ASV_ITS_seqs.fasta", "results/dada2/ASV_table.tsv", "scripts/resolve_input_path.sh", "scripts/filter_len.R"]
 output = [
     "intermediates/dada2/ASV_ITS_seqs.len.fasta",
     "intermediates/dada2/ASV_table.len.tsv",
@@ -1173,7 +1173,7 @@ cleanup() {
 }
 trap cleanup EXIT
 for f in {output}; do rm -f "$ROOT/$f" "$ROOT/$f.tmp.$$"; mkdir -p "$ROOT/${f%/*}"; done
-Rscript "$ROOT/scripts/merge_stats.R" {input[0]} {input[1]} {output[0]}
+Rscript scripts/merge_stats.R {input[0]} {input[1]} {output[0]}
 for f in {output}; do [ -s "$ROOT/$f" ] || { echo "ERROR: merge_stats did not produce non-empty $f" >&2; exit 1; }; done
 PUBLISH_OK=1
 '''
@@ -1233,7 +1233,7 @@ memory = "1G"
 name = "format_taxonomy"
 description = "Reformat SBDI-GTDB reference database files for DADA2"
 when = "!config.skip_taxonomy && !config.skip_dada_taxonomy"
-input = ["intermediates/dada2/db/64711203.fna.gz", "intermediates/dada2/db/64711218.fna.gz"]
+input = ["intermediates/dada2/db/64711203.fna.gz", "intermediates/dada2/db/64711218.fna.gz", "scripts/resolve_input_path.sh", "scripts/taxref_reformat_sbdi-gtdb.sh"]
 output = [
     "intermediates/dada2/assignTaxonomy.fna",
     "intermediates/dada2/addSpecies.fna",
@@ -2187,6 +2187,7 @@ input = [
     "intermediates/qiime2/diversity_core/unweighted_unifrac_distance_matrix.qza",
     "intermediates/qiime2/diversity_core/weighted_unifrac_distance_matrix.qza",
     "intermediates/qiime2/categories_pairwise.txt",
+    "scripts/emit_empty_category_outputs.sh",
 ]
 output = [
     "results/qiime2/diversity/beta_diversity/bray_curtis_distance_matrix-group/index.html",
@@ -2537,6 +2538,7 @@ input = [
     "intermediates/qiime2/table.qza",
     "intermediates/qiime2/taxonomy.qza",
     "intermediates/qiime2/categories_all.txt",
+    "scripts/emit_empty_category_outputs.sh",
 ]
 output = [
     "results/qiime2/ancom/Category-group-ASV/index.html",
@@ -2626,6 +2628,7 @@ input = [
     "intermediates/qiime2/table.qza",
     "intermediates/qiime2/taxonomy.qza",
     "intermediates/qiime2/categories_all.txt",
+    "scripts/emit_empty_category_outputs.sh",
 ]
 output = [
     "results/qiime2/ancombc/differentials/Category-group-ASV/index.html",
@@ -2732,6 +2735,8 @@ input = [
     "intermediates/qiime2/table.qza",
     "intermediates/qiime2/taxonomy.qza",
     "intermediates/qiime2/categories_all.txt",
+    "scripts/emit_empty_category_outputs.sh",
+    "scripts/ancombc_volcanoplot.r",
 ]
 output = [
     "results/qiime2/ancombc2/Category-group-ASV/differentials/index.html",
@@ -2841,7 +2846,7 @@ time_limit = "24h"
 name = "qiime2_preptax"
 description = "Train or stage a QIIME2 Naive-Bayes classifier"
 when = "!config.skip_qiime && config.run_qiime2 && !config.skip_taxonomy && (config.qiime_ref_taxonomy != \"\" || config.qiime_classifier != \"\")"
-input = []
+input = ["scripts/resolve_input_path.sh", "scripts/taxref_reformat_qiime_silva138.sh"]
 output = ["intermediates/qiime2/classifier.qza"]
 shell = '''
 set -euo pipefail
@@ -3042,6 +3047,7 @@ when = "config.picrust"
 input = [
     "results/dada2/ASV_seqs.fasta",
     "results/dada2/ASV_table.tsv",
+    "scripts/resolve_input_path.sh",
 ]
 output = [
     "results/picrust/EC_pred_metagenome_unstrat_descrip.tsv",
@@ -3109,6 +3115,8 @@ input = [
     "results/dada2/ASV_table.tsv",
     "results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/sbdiexport.R",
 ]
 output = [
     "results/SBDI/event.tsv",
@@ -3168,6 +3176,8 @@ description = "SBDI annotation.tsv re-annotating the exported ASV taxonomy"
 when = "config.sbdiexport && !config.skip_taxonomy && !config.skip_dada_taxonomy"
 input = [
     "results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv",
+    "scripts/resolve_input_path.sh",
+    "scripts/sbdiexportreannotate.R",
 ]
 output = [
     "results/SBDI/annotation.tsv",
@@ -3221,6 +3231,9 @@ input = [
     "results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/phyloseq.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/phyloseq/dada2_phyloseq.rds",
@@ -3283,6 +3296,9 @@ input = [
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
     "intermediates/pplace/grafted.newick",
+    "scripts/resolve_input_path.sh",
+    "scripts/phyloseq.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/phyloseq/pplace_phyloseq.rds",
@@ -3339,6 +3355,9 @@ input = [
     "results/kraken2/ASV_tax.kraken2.into-qiime2.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/phyloseq.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/phyloseq/kraken2_phyloseq.rds",
@@ -3390,6 +3409,9 @@ input = [
     "results/sintax/ASV_tax.sintax_format.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/phyloseq.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/phyloseq/sintax_phyloseq.rds",
@@ -3441,6 +3463,9 @@ input = [
     "results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/phyloseq.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/phyloseq/vsearch_lca_phyloseq.rds",
@@ -3492,6 +3517,9 @@ input = [
     "results/dada2/ASV_tax_species.sbdi-gtdb_R11-RS232-1.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/treesummarizedexperiment.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/treesummarizedexperiment/dada2_TreeSummarizedExperiment.rds",
@@ -3548,6 +3576,9 @@ input = [
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
     "intermediates/pplace/grafted.newick",
+    "scripts/resolve_input_path.sh",
+    "scripts/treesummarizedexperiment.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/treesummarizedexperiment/pplace_TreeSummarizedExperiment.rds",
@@ -3604,6 +3635,9 @@ input = [
     "results/kraken2/ASV_tax.kraken2.into-qiime2.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/treesummarizedexperiment.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/treesummarizedexperiment/kraken2_TreeSummarizedExperiment.rds",
@@ -3655,6 +3689,9 @@ input = [
     "results/sintax/ASV_tax.sintax_format.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/treesummarizedexperiment.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/treesummarizedexperiment/sintax_TreeSummarizedExperiment.rds",
@@ -3706,6 +3743,9 @@ input = [
     "results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv",
     "results/dada2/ASV_table.tsv",
     "{config.metadata_file}",
+    "scripts/resolve_input_path.sh",
+    "scripts/treesummarizedexperiment.R",
+    "scripts/rank_columns.R",
 ]
 output = [
     "results/treesummarizedexperiment/vsearch_lca_TreeSummarizedExperiment.rds",
@@ -3911,7 +3951,7 @@ memory = "3G"
 name = "pplace_clustalo_align"
 description = "Align ASVs against the reference alignment with clustalo (PPLACE placement input)"
 when = "config.pplace_tree != \"\""
-input = ["results/dada2/ASV_seqs.fasta", "{config.pplace_aln}"]
+input = ["results/dada2/ASV_seqs.fasta", "{config.pplace_aln}", "scripts/resolve_input_path.sh"]
 output = ["intermediates/pplace/ASV.aln.fa.gz"]
 shell = '''
 set -euo pipefail
@@ -3964,7 +4004,7 @@ memory = "4G"
 name = "pplace_epang_split"
 description = "Split reference+query alignment for EPA-NG (PPLACE)"
 when = "config.pplace_tree != \"\""
-input = ["intermediates/pplace/ASV.aln.fa.gz", "{config.pplace_tree}"]
+input = ["intermediates/pplace/ASV.aln.fa.gz", "{config.pplace_tree}", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/pplace/split.query.fasta.gz",
     "intermediates/pplace/split.reference.fasta.gz",
@@ -4030,6 +4070,7 @@ input = [
     "intermediates/pplace/split.query.fasta.gz",
     "intermediates/pplace/split.reference.fasta.gz",
     "{config.pplace_tree}",
+    "scripts/resolve_input_path.sh",
 ]
 output = [
     "intermediates/pplace/ASV.epa_result.jplace.gz",
@@ -4094,7 +4135,7 @@ memory = "4G"
 name = "pplace_gappa_graft"
 description = "Graft placements onto the reference phylogeny with gappa (PPLACE)"
 when = "config.pplace_tree != \"\""
-input = ["intermediates/pplace/ASV.epa_result.jplace.gz"]
+input = ["intermediates/pplace/ASV.epa_result.jplace.gz", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/pplace/grafted.newick",
 ]
@@ -4153,6 +4194,7 @@ when = "config.pplace_tree != \"\" && config.pplace_taxonomy != \"\""
 input = [
     "intermediates/pplace/ASV.epa_result.jplace.gz",
     "{config.pplace_taxonomy}",
+    "scripts/resolve_input_path.sh",
 ]
 output = [
     "intermediates/pplace/assign.taxonomy.profile.tsv",
@@ -4215,7 +4257,7 @@ memory = "4G"
 name = "pplace_gappa_heattree"
 description = "Heat tree of placement abundances with gappa (PPLACE)"
 when = "config.pplace_tree != \"\""
-input = ["intermediates/pplace/ASV.epa_result.jplace.gz"]
+input = ["intermediates/pplace/ASV.epa_result.jplace.gz", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/pplace/heattree.newick",
     "intermediates/pplace/heattree.colours.txt",
@@ -4275,7 +4317,7 @@ memory = "4G"
 name = "pplace_format_tax"
 description = "Format gappa per-query placements into a taxonomy table (PPLACE)"
 when = "config.pplace_tree != \"\" && config.pplace_taxonomy != \"\""
-input = ["intermediates/pplace/assign.taxonomy.per_query.tsv"]
+input = ["intermediates/pplace/assign.taxonomy.per_query.tsv", "scripts/resolve_input_path.sh", "scripts/format_pplacetax.R"]
 output = [
     "intermediates/pplace/pplace_taxonomy.per_query_unique.tsv",
     "results/pplace/{config.pplace_name}.taxonomy.tsv",
@@ -4332,7 +4374,7 @@ memory = "6G"
 name = "pplace_reformat_tax"
 description = "Reformat the PPLACE taxonomy for phyloseq (PPLACE)"
 when = "config.pplace_tree != \"\" && config.pplace_taxonomy != \"\""
-input = ["results/pplace/{config.pplace_name}.taxonomy.tsv"]
+input = ["results/pplace/{config.pplace_name}.taxonomy.tsv", "scripts/resolve_input_path.sh", "scripts/reformat_tax_for_phyloseq.py"]
 output = ["results/pplace/reformat_{config.pplace_name}.taxonomy.tsv"]
 shell = '''
 set -euo pipefail
@@ -4386,7 +4428,7 @@ memory = "1G"
 name = "kraken2_db_prep"
 description = "Prepare the kraken2 database (untar bundles, validate directories)"
 when = "config.kraken2_ref_tax_custom != \"\""
-input = ["{config.kraken2_ref_tax_custom}"]
+input = ["{config.kraken2_ref_tax_custom}", "scripts/resolve_input_path.sh"]
 output = ["intermediates/kraken2/db.ready"]
 shell = '''
 set -euo pipefail
@@ -4458,6 +4500,7 @@ when = "config.kraken2_ref_tax_custom != \"\""
 input = [
     "results/dada2/ASV_seqs.fasta",
     "intermediates/kraken2/db.ready",
+    "scripts/resolve_input_path.sh",
 ]
 output = [
     "intermediates/kraken2/ASV_tax.kraken2.kraken2.report.txt",
@@ -4520,6 +4563,8 @@ when = "config.kraken2_ref_tax_custom != \"\""
 input = [
     "intermediates/kraken2/ASV_tax.kraken2.kraken2.report.txt",
     "intermediates/kraken2/ASV_tax.kraken2.classifiedreads.txt",
+    "scripts/resolve_input_path.sh",
+    "scripts/format_taxresults_kraken2.R",
 ]
 output = [
     "intermediates/kraken2/ASV_tax.kraken2.keys.tsv",
@@ -4585,7 +4630,7 @@ memory = "3G"
 name = "sintax_format_db"
 description = "Prepare the user SINTAX reference database (gzip-validate + info file)"
 when = "config.sintax_ref_tax_custom != \"\""
-input = ["{config.sintax_ref_tax_custom}"]
+input = ["{config.sintax_ref_tax_custom}", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/sintax/sintaxdb.fa.gz",
     "intermediates/sintax/ref_taxonomy_sintax.txt",
@@ -4655,6 +4700,7 @@ when = "config.sintax_ref_tax_custom != \"\""
 input = [
     "results/dada2/ASV_seqs.fasta",
     "intermediates/sintax/sintaxdb.fa.gz",
+    "scripts/resolve_input_path.sh",
 ]
 output = ["intermediates/sintax/ASV_tax.sintax.tsv"]
 shell = '''
@@ -4712,6 +4758,8 @@ when = "config.sintax_ref_tax_custom != \"\""
 input = [
     "intermediates/sintax/ASV_tax.sintax.tsv",
     "results/dada2/ASV_seqs.fasta",
+    "scripts/resolve_input_path.sh",
+    "scripts/convert_sintax_output.py",
 ]
 output = ["results/sintax/ASV_tax.sintax_format.tsv"]
 shell = '''
@@ -4767,7 +4815,7 @@ memory = "2G"
 name = "vsearch_lca_format_db"
 description = "Prepare the user VSEARCH LCA reference database (gzip-validate + info file)"
 when = "config.vsearch_lca_ref_tax_custom != \"\""
-input = ["{config.vsearch_lca_ref_tax_custom}"]
+input = ["{config.vsearch_lca_ref_tax_custom}", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/vsearch_lca/sintaxdb.fa.gz",
     "intermediates/vsearch_lca/ref_taxonomy_vsearch_lca.txt",
@@ -4838,6 +4886,7 @@ when = "config.vsearch_lca_ref_tax_custom != \"\""
 input = [
     "results/dada2/ASV_seqs.fasta",
     "intermediates/vsearch_lca/sintaxdb.fa.gz",
+    "scripts/resolve_input_path.sh",
 ]
 output = ["intermediates/vsearch_lca/ASV_tax.lca", "intermediates/vsearch_lca/ASV_tax_vsearch_lca.txt"]
 shell = '''
@@ -4895,6 +4944,8 @@ when = "config.vsearch_lca_ref_tax_custom != \"\""
 input = [
     "intermediates/vsearch_lca/ASV_tax.lca",
     "results/dada2/ASV_seqs.fasta",
+    "scripts/resolve_input_path.sh",
+    "scripts/convert_vsearch_lca_output.py",
 ]
 output = ["results/vsearch_lca/ASV_tax.vsearch_lca_format.tsv"]
 shell = '''
@@ -4952,7 +5003,7 @@ memory = "2G"
 name = "sidle_db_prep"
 description = "Validate and stage the SIDLE custom reference database"
 when = "config.sidle_ref_tax_custom != \"\""
-input = ["{config.sidle_ref_tax_custom}"]
+input = ["{config.sidle_ref_tax_custom}", "scripts/resolve_input_path.sh"]
 output = [
     "intermediates/sidle/db.ready",
     "intermediates/sidle/db_taxonomy.txt",
@@ -5083,7 +5134,7 @@ memory = "3G"
 name = "sidle_indbaligned"
 description = "Import SIDLE custom aligned reference sequences into QIIME2"
 when = "config.sidle_ref_tax_custom != \"\" && config.sidle_ref_aln_custom != \"\""
-input = ["intermediates/sidle/db.ready"]
+input = ["intermediates/sidle/db.ready", "scripts/resolve_input_path.sh"]
 output = ["intermediates/sidle/db_alignedsequences.qza"]
 shell = '''
 set -euo pipefail
@@ -5495,6 +5546,8 @@ when = "config.sidle_ref_tax_custom != \"\""
 input = [
     "intermediates/sidle/reconstruction_map.qza",
     "intermediates/sidle/reconstruction_summary.qza",
+    "scripts/resolve_input_path.sh",
+    "scripts/sidle_prefilter_tablerecon.sh",
 ]
 expand_inputs = [
     { pattern = "intermediates/sidle/trimmed/{region}_table.qza", variables = { region = "config.sidle_regions" } },
@@ -5519,7 +5572,13 @@ export NUMBA_CACHE_DIR="$ROOT/$WRK/numbacache"
 mkdir -p "$WRK/xdgconfig" "$WRK/mplconfigdir" "$WRK/numbacache" intermediates/sidle
 for f in {output}; do rm -rf "$ROOT/$f"; done
 ALLIN=()
-while IFS= read -r _line; do ALLIN+=("$_line"); done < <(printf '%s\n' {input})
+while IFS= read -r _line; do
+    case "$_line" in
+        scripts/resolve_input_path.sh|*/scripts/resolve_input_path.sh|scripts/sidle_prefilter_tablerecon.sh|*/scripts/sidle_prefilter_tablerecon.sh)
+            continue ;;
+    esac
+    ALLIN+=("$_line")
+done < <(printf '%s\n' {input})
 N=$(( (${#ALLIN[@]} - 2) / 2 ))
 if [ "$N" -lt 1 ] || [ $((2 * N + 2)) -ne "${#ALLIN[@]}" ]; then echo "SIDLE: unexpected table reconstruction input count ${#ALLIN[@]}" >&2; exit 1; fi
 MAP=${ALLIN[0]}
@@ -5632,6 +5691,7 @@ when = "config.sidle_ref_tax_custom != \"\""
 input = [
     "intermediates/sidle/reconstruction_taxonomy.tsv",
     "intermediates/sidle/reconstructed_feature-table.tsv",
+    "scripts/sidle_filttax.R",
 ]
 output = [
     "results/sidle/reconstructed_taxonomy.tsv",
@@ -5736,6 +5796,7 @@ when = "config.sidle_ref_tax_custom != \"\" && config.sidle_ref_aln_custom != \"
 input = [
     "results/sidle/reconstructed_fragments.fasta",
     "{config.sidle_ref_tree_custom}",
+    "scripts/resolve_input_path.sh",
 ]
 output = [
     "results/sidle/reconstructed_tree.qza",

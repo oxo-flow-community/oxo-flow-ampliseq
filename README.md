@@ -264,16 +264,21 @@ mapping rule, shared-root concurrent SIDLE scatter regions, and the
 2026-12-21 hardness matrix: `dada2_merge` empty-glob branches, per-rule
 mktemp scratch cleanup and failure-on-rerun stale-output removal for every
 non-strict work-dir rule (PPLACE, phyloseq/TSE/SBDI, ITSx/ITSxRust, PICRUSt2,
-Kraken2/SINTAX/VSEARCH chains), with explicit absolute, tilde and relative
-config-path cases for the PPLACE, phyloseq/TSE/SBDI metadata, SINTAX/VSEARCH
-and raw-dir rules (plus `sidle_tablerecon`/SIDLE reference paths and the
-kraken2 DB), ITSx `full`/`its1`/`its2` × `its_partial` and ITSxRust region
+Kraken2/SINTAX/VSEARCH chains), with shell-level absolute, tilde and
+relative resolver cases for the PPLACE, phyloseq/TSE/SBDI metadata,
+SINTAX/VSEARCH and raw-dir rules (the tilde cases exercise the shell
+resolver only; the real-engine preflight boundary is asserted separately in
+`test/test_engine_paths.py`), plus `sidle_tablerecon`/SIDLE reference paths
+and the kraken2 DB, ITSx `full`/`its1`/`its2` × `its_partial` and ITSxRust region
 and no-QC-JSON branches, success and empty-output paths for the eight
 single-line Rscript wrappers, `pplace_model`, kraken2 `.tgz` and gzip-magic
 passthrough branches, mutation checks restoring the old `"$ROOT/{input[N]}"`
 prefix and dropping the resolver source line, plus the strict-shell static
 guard and its real-rule mutations in `test/test_guard.py`;
-`test/test_engine_runtime.py`
+`test/test_engine_paths.py` checks the real-engine config-path preflight
+contract (relative/absolute declared inputs execute, literal tilde declared
+inputs fail with the documented boundary, shell-only tilde runs) and
+`--workdir` source linking; `test/test_engine_runtime.py`
 executes the empty-category rule shells through the real oxo-flow engine
 (with a mutation test restoring the old exit-0/no-output shell);
 `test/test_audit_fixes.py` executes the real R helpers (ITS full-sequence
@@ -555,11 +560,13 @@ Other notes:
 Every one of the 100 rule shells starts with `set -euo pipefail` (enforced by
 `test/test_guard.py`, including mutation tests that remove the line, clear a
 work scratch dir or restore a `$(ls ... | tr ...)` command substitution and
-assert the guard fails). Rules that invoke tools in a scratch directory use a
-per-run `mktemp -d` directory under `work/.<rule>.XXXXXX` with an `EXIT` trap
-that removes it; the chunked taxonomy rules keep their cleared `work/<rule>`
-directory and the daemon-free `kraken2_db_prep` keeps its cleared persistent
-`work/kraken2_db_prep` DB staging directory because `db.ready` points at it.
+assert the guard fails). Rules that invoke tools in a scratch directory use
+either a per-run `mktemp -d` directory under `work/.<rule>.XXXXXX` with an
+`EXIT` trap that removes it, or a cleared fixed `work/<rule>` directory —
+the latter applies to the QIIME2 and SIDLE rules (cleared, not
+mktemp-isolated), the chunked taxonomy rules, and the daemon-free
+`kraken2_db_prep` (cleared persistent `work/kraken2_db_prep` DB staging
+directory because `db.ready` points at it).
 Declared outputs are cleared before a rerun, tool products are validated
 non-empty, and results are copied to a `.tmp.$$` file in the destination
 directory then renamed into place, so a failed or `--rerun` invocation can
@@ -568,19 +575,41 @@ single-line wrappers (`fastqc`, `cutadapt_summary*`, `dada2_quality_*`,
 `dada2_err`, `dada2_rmchimera`, `dada2_stats`, `merge_stats`) follow the same
 clear/validate/cleanup contract.
 
-Config-supplied input paths may be relative to the workflow root, absolute
-(the standard bench staged-reference wiring under `refdata/<repo>/`) or
-tilde (`~/...`). The rules that stage declared inputs into a per-rule
-scratch/work directory resolve each path through
-`scripts/resolve_input_path.sh` (`resolve_input_path`), which joins
-relative paths to `$ROOT`, leaves absolute paths unchanged and expands
-`~`/`~/...` via `$HOME`; the same helper resolves the direct config paths
-(`kraken2_db_prep`, `qiime2_preptax`, `sidle_db_prep`, `sidle_indbaligned`,
-`sidle_treerecon`, `sidle_tablerecon`). `test/test_guard.py` forbids the old
-`"$ROOT/{input[N]}"`/`"$ROOT/{config.*}"` prefix (which broke absolute and
-tilde paths) and requires any rule using the resolver to source it, with
-mutation tests restoring both defects; `test/test_rule_shells.py` executes
-the relative/absolute/tilde cases and proves the old prefix fails.
+Config-supplied paths: the engine's missing-input preflight resolves declared
+rule `input` paths against the workflow root (relative) or accepts absolute
+paths; it does **not** expand `~`. Any config key that appears in a scheduled
+rule's declared `input` — `metadata_file`, `pplace_aln`, `pplace_tree`,
+`pplace_taxonomy`, `sintax_ref_tax_custom`, `vsearch_lca_ref_tax_custom`,
+`kraken2_ref_tax_custom`, `raw_dir`, `sidle_ref_tax_custom`,
+`sidle_ref_tree_custom` — must therefore be relative to the workflow root or
+absolute (for staged bench/home references pass the expanded absolute path,
+e.g. `--arg metadata_file="$HOME/oxo-bench/refdata/<repo>/metadata.tsv"`).
+A literal `~/...` in a declared input is rejected by engine preflight before
+any shell runs (e.g. `rule 'sbdiexport': input '~/refs/metadata.tsv' does not
+exist and no rule produces it`), on both engine v0.36.1 and v0.38.0; this is
+an engine boundary, not a shell limitation. The shell resolver
+(`scripts/resolve_input_path.sh`: relative -> `$ROOT/...`, absolute
+unchanged, `~`/`~/...` -> `$HOME/...`) is used by the staging/direct config
+paths (`kraken2_db_prep`, `qiime2_preptax`, `sidle_db_prep`,
+`sidle_indbaligned`, `sidle_treerecon`, `sidle_tablerecon`, and the
+scratch-staging rules), so literal `~` still works for shell-only config
+paths that never enter engine preflight (e.g. `qiime_classifier` on
+`qiime2_preptax`, and `sidle_ref_seq_custom`/`sidle_ref_aln_custom` when the
+declared SIDLE tax/tree paths are relative or absolute).
+`test/test_guard.py` forbids the old `"$ROOT/{input[N]}"`/`"$ROOT/{config.*}"`
+prefix (which broke absolute paths), requires any rule using the resolver to
+source it, and requires every dynamically invoked `$ROOT/scripts/...` script
+to be declared in the rule's `input` so the engine's `--workdir` source
+linker symlinks it (plain root-relative interpreter invocations such as
+`Rscript scripts/foo.R` are auto-linked by the engine and are used where the
+rule runs from the workflow root). `test/test_rule_shells.py` executes the
+shell-level relative/absolute/tilde cases and proves the old prefix fails;
+`test/test_engine_paths.py` asserts the real-engine contract: relative and
+absolute declared config inputs run end-to-end, literal tilde declared
+inputs fail preflight with the documented error (while a shell-only
+`qiime_classifier=~/...` runs through the engine), and representative real
+shells run from an external `--workdir` with the resolver and helper scripts
+symlinked.
 
 ## Test
 

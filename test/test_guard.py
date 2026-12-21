@@ -184,6 +184,11 @@ class StrictShellGuardTests(unittest.TestCase):
             if "resolve_input_path" in shell and \
                     '. "$ROOT/scripts/resolve_input_path.sh"' not in shell:
                 bad.append("missing-resolver-source:" + name)
+            declared_inputs = set(rule.get("input", []))
+            for ref in re.findall(
+                    r'\$ROOT/scripts/([A-Za-z0-9_.\-]+)', shell):
+                if "scripts/" + ref not in declared_inputs:
+                    bad.append("unlinked-script:%s:%s" % (name, ref))
             if "work/" in shell and "mktemp" not in shell:
                 cleared = bool(re.search(
                     r"rm -rf[^\n]*(?:work/|\$WRK|\$WORK|\$ROOT/work/)", shell))
@@ -263,6 +268,24 @@ class StrictShellGuardTests(unittest.TestCase):
         self.assertTrue(any(
             item.startswith("missing-resolver-source:")
             for item in self.offenders(rules)))
+
+    def test_mutation_missing_script_input_is_detected(self):
+        # Removing a resolver script from a rule's declared inputs breaks the
+        # engine's --workdir source linking; the guard must flag it.
+        with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
+            text = handle.read()
+        needle = ('input = ["results/dada2/ASV_seqs.fasta", '
+                  '"{config.pplace_aln}", "scripts/resolve_input_path.sh"]')
+        self.assertIn(needle, text)
+        mutated = text.replace(
+            needle,
+            'input = ["results/dada2/ASV_seqs.fasta", "{config.pplace_aln}"]',
+            1)
+        self.assertNotEqual(mutated, text)
+        rules = harness.load_rules(mutated)
+        self.assertIn(
+            "unlinked-script:pplace_clustalo_align:resolve_input_path.sh",
+            self.offenders(rules))
 
 
 if __name__ == "__main__":
