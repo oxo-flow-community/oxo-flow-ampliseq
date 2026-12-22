@@ -6,7 +6,7 @@ Every tracked ``*.oxoflow`` file (from ``git ls-files``) is parsed and any
 reader (``tomllib`` on Python >= 3.11) handles line-start directives, inline
 tables, quoted keys and dotted keys uniformly and ignores comments/strings.
 A dependency-free fallback scanner supports older interpreters such as the
-bench login host's Python 3.6; it must agree with the TOML reader.
+older hosts' Python 3.6; it must agree with the TOML reader.
 
 Tracked scope avoids false positives from untracked local engine checkouts or
 temporary ``.oxoflow`` files; CI checks out a clean git working tree.

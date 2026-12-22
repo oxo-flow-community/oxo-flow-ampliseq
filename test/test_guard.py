@@ -289,7 +289,7 @@ class StrictShellGuardTests(unittest.TestCase):
         self.assertIn("ls-pipe:dada2_merge", self.offenders(rules))
 
     def test_mutation_root_prefixed_input_is_detected(self):
-        # Restore the review D1 old `"$ROOT/{input[N]}"` copy in a real
+        # Restore the old `"$ROOT/{input[N]}"` copy in a real
         # hardened rule; the guard must flag that rule.
         with open(os.path.join(REPO, "main.oxoflow"), "r") as handle:
             text = handle.read()

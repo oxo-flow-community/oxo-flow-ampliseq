@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Engine runtime validation for QIIME2 empty-category branches (finding 4).
+"""Engine runtime validation for QIIME2 empty-category branches.
 
 Each rule shell is rendered from main.oxoflow and executed through the real
 oxo-flow engine in a minimal system-environment workflow. The pre-fix shells

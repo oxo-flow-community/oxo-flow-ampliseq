@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Executed tests for the scientific-audit fixes (findings 1, 2, 5, 7).
+"""Executed regression tests for DADA2/ITS helper behavior.
 
 Runs the real base-R helper scripts with Rscript when available:
 - add_full_sequence_to_taxfile.R maps ITS-cut taxonomy onto full ASVs,
@@ -141,7 +141,7 @@ class AuditFixTests(unittest.TestCase):
     def setUp(self):
         self.rscript = real_rscript()
         if not self.rscript:
-            self.skipTest("Rscript not installed; executed R audit-fix tests skipped")
+            self.skipTest("Rscript not installed; executed R helper tests skipped")
 
     def test_add_full_sequence_r_mapping(self):
         tmp = tempfile.mkdtemp(prefix="oxo-map-its-")

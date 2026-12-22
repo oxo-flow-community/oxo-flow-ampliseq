@@ -3,7 +3,7 @@
 #
 # The engine renders {input[i]} / {config.*} placeholders as the configured
 # path string verbatim: relative paths are relative to the workflow root,
-# absolute paths (e.g. bench-staged references under refdata/<repo>/) must
+# absolute paths (e.g. shared reference files under /data/reference/) must
 # stay absolute, and a leading "~" is a home path that shell quoting would
 # otherwise prevent bash from expanding.  Rule shells use this helper so all
 # three path forms work identically:
