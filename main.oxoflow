@@ -13,7 +13,8 @@
 #   MultiQC
 # QIIME2 import + taxa barplot are ported but gated behind
 # run_qiime2 = true (default false) and are NOT part of the port's
-# default execution path; see README "Usage" and "Live-test scope".
+# default execution path; see README "Usage", "QIIME2 environment" and
+# "Verification scope and offline runs".
 #
 # Every rule runs in the workflow workdir; all file paths are
 # explicit. Files consumed only between rules live under
@@ -22,28 +23,28 @@
 
 [workflow]
 name = "oxo-flow-ampliseq"
-version = "0.1.0"
+version = "3.1.0"
 description = "Amplicon sequencing (16S/ITS) analysis with DADA2 and QIIME2 barplots — oxo-flow port of nf-core/ampliseq 3.1.0 (default path: FastQC -> cutadapt -> DADA2 denoise -> DADA2 taxonomy -> MultiQC; QIIME2 import + barplot are gated behind run_qiime2 = true, default false)"
 author = "oxo-flow-community"
 sample_groups_file = "test/fixtures/groups.tsv"
 
 [config]
 # --- primers (upstream default null renders literal "null" adapters;
-#     port uses empty strings — see README fidelity table) ---
+#     port uses empty strings — see PORTING.md) ---
 primer_fwd = ""
 primer_rev = ""
 # --- cutadapt ---
-cutadapt_min_overlap = 3
-cutadapt_max_error_rate = 0.1
+cutadapt_min_overlap = 3      # bp; -O minimum overlap
+cutadapt_max_error_rate = 0.1 # fraction (0-1); -e max error rate
 # --- DADA2 filtering / denoising ---
-trunc_qmin = 25
-trunc_rmin = 0.75
+trunc_qmin = 25               # Phred; quality threshold for auto truncation
+trunc_rmin = 0.75             # fraction (0-1); reads needed at trunc_qmin
 quality_type = "Auto"
-truncq = 2
-min_len = 50
-max_len = "Inf"
-max_ee = 2
-seed = 100            # applied via set.seed() in the DADA2 R scripts and vsearch --randseed
+truncq = 2                    # Phred; truncQ
+min_len = 50                  # bp; minLen
+max_len = "Inf"               # bp or "Inf"; maxLen
+max_ee = 2                    # max expected errors per read
+seed = 100                    # int; RNG seed (set.seed in the DADA2 R scripts and vsearch --randseed)
 sample_inference = "pooled"   # "independent" | "pooled" | "pseudo"; upstream default flipped independent->pooled in 3.0.0 (#1027)
 mergepairs_strategy = "merge"      # "merge" | "consensus" | "concatenate" (consensus = upstream conditional merge/concatenate)
 # upstream mergepairs_consensus_* defaults (used when mergepairs_strategy = "consensus")
@@ -61,11 +62,11 @@ mergepairs_consensus_percentile_cutoff = 0.001
 # to that label and are not derived from these config keys; changing
 # dada_ref_taxonomy/URLs to another database also requires renaming the
 # outputs/consumers and replacing scripts/taxref_reformat_sbdi-gtdb.sh.
-# See README "Other notes".
-dada_min_boot = 50
+# See README "Known limitations" and PORTING.md.
+dada_min_boot = 50            # percent bootstrap (0-100)
 dada_taxonomy_rc = false
 dada_addspecies_allowmultiple = false
-dada_assign_chunksize = 10000
+dada_assign_chunksize = 10000 # sequences per taxonomy chunk
 dada_assign_taxlevels = "Domain,Kingdom,Phylum,Class,Order,Family,Genus,Species"
 dada_ref_taxonomy = "sbdi-gtdb=R11-RS232-1"
 dada_ref_taxonomy_urls = "https://ndownloader.figshare.com/files/64711203,https://ndownloader.figshare.com/files/64711218"
@@ -89,11 +90,12 @@ skip_barplot = false
 skip_taxonomy = false
 skip_dada_taxonomy = false
 # the QIIME2 rules run in envs/qiime2.yaml (QIIME2 2026.1 amplicon conda
-# env, built from the official URL channel; a large multi-hundred-package
-# environment that must be built before enabling). Upstream runs qiime2
-# always; the port gates it (default false) so a fresh clone completes the
-# DADA2 analysis without building the QIIME2 env. Set true (after building
-# the env) to enable.
+# env from the official URL channel; a large multi-hundred-package
+# environment). oxo-flow auto-creates the content-addressed env
+# qiime2-<sha256(envs/qiime2.yaml)[:8]> on first use; prebuild it explicitly
+# with `conda env create -n qiime2-<hash8> -f envs/qiime2.yaml` for offline
+# or controlled setups. Upstream runs qiime2 always; the port gates it
+# (default false). Set true to enable.
 run_qiime2 = false
 # --- ITS branch (upstream params.illumina_pe_readthrough / cut_its /
 #     its_partial / its_extractor — all default off -> 16S path) ---
@@ -102,7 +104,7 @@ illumina_pe_readthrough = false   # fungal ITS long reads: skip quality-based
                           # placeholders) + a second cutadapt read-through pass
                           # removing revcomp primers (requires primer_fwd/rev)
 cut_its = "none"          # "none" | "full" | "its1" | "its2"
-its_partial = 0           # keep partial ITS hits (ITSx --partial N)
+its_partial = 0           # int; keep partial ITS hits (ITSx --partial N)
 its_extractor = "itsx"    # "itsx" | "itsxrust"
 # --- multi-run merge (upstream DADA2_MERGE globs *.stats.tsv /
 #     *.ASVtable.rds when several --run_ids are given) ---
@@ -114,17 +116,17 @@ skip_qiime_downstream = false
 skip_abundance_tables = false   # feature-table exports (abs/rel)
 skip_alpha_rarefaction = false
 skip_diversity_indices = false
-diversity_rarefaction_depth = 500  # floor for core-metrics depth
+diversity_rarefaction_depth = 500  # reads; floor for core-metrics depth
 qiime_adonis_formula = ""      # comma-separated, e.g. "group"
-tax_agglom_min = 2
-tax_agglom_max = 6
+tax_agglom_min = 2             # QIIME2 taxonomic level (2 = phylum)
+tax_agglom_max = 6             # QIIME2 taxonomic level (6 = genus)
 ancom = false
 ancombc = false
 ancombc2 = false
 ancombc_formula = ""           # comma-separated formulas
 ancombc2_formula = ""
-ancombc_effect_size = 1
-ancombc_significance = 0.05
+ancombc_effect_size = 1          # log fold-change threshold
+ancombc_significance = 0.05      # significance threshold (0-1)
 # --- QIIME2 taxonomy classifier (upstream params.qiime_ref_taxonomy /
 #     params.qiime_classifier (3.1.0 rename of params.classifier) — off by
 #     default; DADA2 taxonomy is the
@@ -151,17 +153,17 @@ skip_report = true
 #     default, each gated on its *_ref_tax_custom / pplace_tree key) ---
 kraken2_ref_tax_custom = ""    # kraken2 db directory or .tar.gz bundle
 sintax_ref_tax_custom = ""     # FASTA with SINTAX-formatted headers (plain or gzipped)
-sintax_cutoff = 0.8              # SINTAX classification confidence cutoff (upstream --sintax_cutoff, #1066; default 0.8)
+sintax_cutoff = 0.8              # fraction (0-1); SINTAX confidence cutoff (upstream --sintax_cutoff, #1066)
 vsearch_lca_ref_tax_custom = ""  # FASTA with taxonomy headers (plain or gzipped)
 kraken2_confidence = 0.0       # upstream params.kraken2_confidence
 kraken2_assign_taxlevels = ""  # upstream default "D,P,C,O,F,G,S" (used when empty)
 sintax_assign_taxlevels = ""   # upstream default "Kingdom,Phylum,Class,Order,Family,Genus,Species"
 vsearch_lca_assign_taxlevels = ""  # same default as sintax
-vsearch_lca_id = 0.9           # upstream params.vsearch_lca_id
+vsearch_lca_id = 0.9           # fraction (0-1); upstream params.vsearch_lca_id
 vsearch_lca_maxaccepts = 0     # upstream params.vsearch_lca_maxaccepts
 vsearch_lca_maxrejects = 0     # upstream params.vsearch_lca_maxrejects
-vsearch_lca_lca_cutoff = 0.9   # upstream params.vsearch_lca_lca_cutoff
-vsearch_lca_query_cov = 1.0    # upstream params.vsearch_lca_query_cov
+vsearch_lca_lca_cutoff = 0.9   # fraction (0-1); upstream params.vsearch_lca_lca_cutoff
+vsearch_lca_query_cov = 1.0    # fraction (0-1); upstream params.vsearch_lca_query_cov
 # --- PPLACE phylogenetic placement (upstream params.pplace_*; the
 #     chain runs when pplace_tree is set — EPA-NG placement of ASVs on a
 #     user tree, GAPPA graft/assign/heat-tree, clustalo alignment) ---
@@ -191,7 +193,7 @@ sidle_regions = "V4"             # comma-separated region names, e.g. "V4,V1V3"
 sidle_trim_lengths = ""        # comma-separated trim lengths, positionally aligned with sidle_regions
 sidle_fw_primers = ""          # comma-separated forward primers, positionally aligned with sidle_regions
 sidle_rv_primers = ""          # comma-separated reverse primers, positionally aligned with sidle_regions
-sidle_min_counts = 0           # prefilter: keep samples with >= this many total counts across regions (upstream task.ext.min_counts, default 0)
+sidle_min_counts = 0           # reads; prefilter: keep samples with >= this many total counts across regions (upstream task.ext.min_counts, default 0)
 
 # Reference database declaration (surfaced in the engine-native versions.yml
 # export: `oxo-flow report --versions-yml`). The SBDI-GTDB taxonomy is the
@@ -1312,6 +1314,10 @@ output = [
 ]
 shell = '''
 set -euo pipefail
+if [ "{config.dada_ref_taxonomy}" != "sbdi-gtdb=R11-RS232-1" ]; then
+    echo "ERROR: unsupported dada_ref_taxonomy '{config.dada_ref_taxonomy}'; this workflow supports only sbdi-gtdb=R11-RS232-1 (output names and the format script are fixed to that reference)" >&2
+    exit 1
+fi
 mkdir -p intermediates/dada2/db
 # Resumable retry download through scripts/download_verified_gz.sh:
 # - an existing gzip-valid output is skipped (no network request; avoids
@@ -1335,7 +1341,7 @@ memory = "1G"
 # ------------------------------------------------------------------
 # R23  FORMAT_TAXONOMY  (process_single; port env envs/ubuntu2004.yaml
 #      reproduces quay.io/nf-core/ubuntu:20.04 — upstream declares
-#      biocontainers:v1.2.0_cv1, see README fidelity table)
+#      biocontainers:v1.2.0_cv1, see PORTING.md)
 #      Reformat downloaded DB files to assignTaxonomy.fna /
 #      addSpecies.fna + ref_taxonomy info file.
 #      Runs in a scratch dir because the reformat script globs "*".
@@ -1408,7 +1414,7 @@ memory = "1G"
 #      concatenation semantics; scripts/run_chunked_taxonomy.sh runs
 #      under set -euo pipefail, removes stale chunks/outputs first,
 #      checks every chunk's Rscript status + row counts, and publishes
-#      only after all chunks validate. See README fidelity table.
+#      only after all chunks validate. See PORTING.md.
 # ------------------------------------------------------------------
 [[rules]]
 name = "dada2_taxonomy"

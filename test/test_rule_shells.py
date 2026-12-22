@@ -572,7 +572,7 @@ class RuleShellTests(unittest.TestCase):
         self.assertFalse(os.path.isdir(os.path.join(
             res["root"], "work", "dada2_taxonomy_its")))
 
-    # ---- 2026-12-21 audit hardening tests --------------------------------
+    # ---- strict-shell hardening tests ------------------------------------
     def _outputs(self, name, cfg=None, sample=None, region=None):
         _shell, _inputs, outputs = harness.render_rule(
             self.rules[name], cfg or self.cfg, sample=sample, region=region)
@@ -1212,7 +1212,7 @@ class RuleShellTests(unittest.TestCase):
                     self.assertFalse(
                         os.path.exists(os.path.join(res["root"], rel)), rel)
 
-    # ---- 2026-12-21 review D1: path-form resolution ---------------------
+    # ---- path-form resolution tests -------------------------------------
     def _write_fixture(self, path, data):
         parent = os.path.dirname(path)
         if parent:
@@ -1435,6 +1435,19 @@ class RuleShellTests(unittest.TestCase):
                                      rule_override=no_source)
                 self.assertNotEqual(bad2["rc"], 0)
                 self.assertIn("resolve_input_path", bad2["err"])
+
+    def test_download_taxonomy_db_rejects_unsupported_reference(self):
+        """Changing dada_ref_taxonomy away from SBDI-GTDB fails fast."""
+        self.assertEqual(self.cfg["dada_ref_taxonomy"], "sbdi-gtdb=R11-RS232-1")
+        bad = self.run_rule(
+            "download_taxonomy_db",
+            cfg=self._cfg(dada_ref_taxonomy="other=db-R1"),
+        )
+        self.assertNotEqual(bad["rc"], 0)
+        self.assertIn("unsupported dada_ref_taxonomy", bad["err"])
+        self.assertIn("sbdi-gtdb=R11-RS232-1", bad["err"])
+        for rel in bad["outputs"]:
+            self.assertFalse(os.path.exists(os.path.join(bad["root"], rel)), rel)
 
 
 if __name__ == "__main__":

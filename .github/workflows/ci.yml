@@ -12,15 +12,13 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install oxo-flow (pinned release tarball)
-        # Pinned for deterministic CI. v0.36.1 is the engine line validated
-        # against this workflow: validate/lint clean, default + SIDLE branch
-        # planning, and the branch matrix in test/test_engine_plan.py (the
-        # earlier empty-scatter-domain plan failure on v0.30.1/v0.31.0 is
-        # fixed by the non-empty sidle_regions placeholder in main.oxoflow).
-        # Asset URL verified via the releases API.
+        # v0.36.1 is the engine floor validated against this workflow. The
+        # archive is pinned by URL and checked against the release's
+        # SHA256SUMS.txt before extraction.
         run: |
           curl -fL -o oxo-flow.tar.gz \
             https://github.com/Traitome/oxo-flow/releases/download/v0.36.1/oxo-flow-v0.36.1-x86_64-unknown-linux-gnu.tar.gz
+          echo "bd5bd067a211aea105c5c8ddb33ab4e17fa243f7a1b9669b13aed504775b158f  oxo-flow.tar.gz" | sha256sum -c -
           tar xzf oxo-flow.tar.gz
           sudo mv oxo-flow /usr/local/bin/
           oxo-flow --version

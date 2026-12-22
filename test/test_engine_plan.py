@@ -182,7 +182,7 @@ def main():
                       "qiime2_export_reltax"],
     )
     check(
-        "offline-bench-profile",
+        "offline-skip-taxonomy",
         [("skip_taxonomy", "true"), ("skip_dada_taxonomy", "true")],
         must_run=["cutadapt_summary", "dada2_denoising", "dada2_merge", "multiqc"],
         must_not_run=["download_taxonomy_db", "format_taxonomy", "dada2_taxonomy",

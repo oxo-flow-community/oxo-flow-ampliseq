@@ -268,11 +268,11 @@ fi
 if grep -q 'i.e. the full default path runs' README.md; then
     fail "README still claims the full default path runs without the QIIME2 caveat"
 fi
-SECTION=$(awk '/^## Live-test scope and offline profile/{f=1;next} /^## /{f=0} f' README.md)
-[ -n "$SECTION" ] || fail "README missing Live-test scope section"
+SECTION=$(awk '/^## Verification scope and offline runs/{f=1;next} /^## /{f=0} f' README.md)
+[ -n "$SECTION" ] || fail "README missing Verification scope and offline runs section"
 for needle in 'skip_taxonomy=true' 'skip_dada_taxonomy=true' 'download_taxonomy_db' \
               'format_taxonomy' 'dada2_taxonomy_its' 'run_qiime2' 'not'; do
-    printf '%s\n' "$SECTION" | grep -qF "$needle" || fail "README live-test scope missing '$needle'"
+    printf '%s\n' "$SECTION" | grep -qF "$needle" || fail "README verification/offline section missing '$needle'"
 done
 grep -qF 'Fixed reference label / output names' README.md || fail "README missing fixed reference label limitation"
 CFG=$(sed -n '/# --- DADA2 taxonomy assignment ---/,/# --- run \/ metadata ---/p' main.oxoflow)

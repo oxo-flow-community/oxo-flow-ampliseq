@@ -8,7 +8,8 @@ matrix (live: 'Error matrix is NULL'). This generator emits 10 16S-like
 templates x ~200 reads each with ~1% substitutions and ILLUMINA-LIKE
 DECLINING qualities (Q40 -> Q20 down the read). Uniform Q40 also gives
 a NULL matrix: the loess error-rate fit needs error observations across
-the quality range (live round 2: 0.5% + all-'I' qualities still NULL).
+the quality range (0.5% substitutions with uniform Q40 qualities also
+yielded a NULL matrix).
 
 V4-region realism: earlier versions built templates as 27F primer +
 RANDOM 210nt + 1492R region. Live-verified against the SBDI-GTDB R11
