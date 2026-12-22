@@ -411,8 +411,8 @@ declares the SBDI-GTDB reference for `oxo-flow report --versions-yml`.
 | `max_len` | `"Inf"` | int, bp, or `Inf`; `maxLen` after filtering |
 | `max_ee` | 2 | number; maximum expected errors per read (`maxEE`) |
 | `seed` | 100 | int; random seed for the DADA2 R scripts (`set.seed`) and vsearch `--randseed` |
-| `sample_inference` | `"pooled"` | `pooled` (default) | `independent` | `pseudo`; DADA2 sample inference mode |
-| `mergepairs_strategy` | `"merge"` | `merge` (default) | `concatenate` | `consensus`; `consensus` runs the conditional merge/concatenate reconciliation |
+| `sample_inference` | `"pooled"` | `pooled` (default) \| `independent` \| `pseudo`; DADA2 sample inference mode |
+| `mergepairs_strategy` | `"merge"` | `merge` (default) \| `concatenate` \| `consensus`; `consensus` runs the conditional merge/concatenate reconciliation |
 | `mergepairs_consensus_match` | 1 | int, alignment score; consensus match reward (default 1; only with `mergepairs_strategy = "consensus"`) |
 | `mergepairs_consensus_mismatch` | -2 | int, alignment score; mismatch penalty (default -2) |
 | `mergepairs_consensus_gap` | -4 | int, alignment score; gap penalty (default -4) |
@@ -455,9 +455,9 @@ declares the SBDI-GTDB reference for `oxo-flow report --versions-yml`.
 | key | default | allowed / units / notes |
 |---|---|---|
 | `illumina_pe_readthrough` | false | bool; ITS long-read read-through pass (revcomp primer cutadapt pass + truncLen=0 placeholders); requires non-empty `primer_fwd`/`primer_rev` |
-| `cut_its` | `"none"` | `none` (default) | `full` | `its1` | `its2`; extract ITS regions before length filtering/taxonomy |
+| `cut_its` | `"none"` | `none` (default) \| `full` \| `its1` \| `its2`; extract ITS regions before length filtering/taxonomy |
 | `its_partial` | 0 | int; `--partial N` value for ITS extraction (default 0) |
-| `its_extractor` | `"itsx"` | `itsx` (default) | `itsxrust`; ITS extraction tool |
+| `its_extractor` | `"itsx"` | `itsx` (default) \| `itsxrust`; ITS extraction tool |
 
 ### Multi-run merge
 
@@ -622,9 +622,12 @@ bash test/run.sh
 
 The acceptance suite is **non-destructive**: before any clean-tree step it
 moves pre-existing `results/`, `.oxo-flow/` and `logs/` to a sibling backup
-and restores them on exit (including failure), so it is safe to run in a
-checkout containing real outputs; `test/preserve_outputs_test.sh` verifies
-that behavior and runs first. The suite needs `oxo-flow` (the pinned
+and restores them on exit (including failure); if any restore step fails the
+backup is kept and reported and the suite exits nonzero, so it is safe to run
+in a checkout containing real outputs. `test/preserve_outputs_test.sh`
+exercises nested/invalid paths, backup and restore failure injection
+(including the real `test/run.sh`) and runs first; `test/check_markdown_tables.py`
+guards README table syntax. The suite needs `oxo-flow` (the pinned
 v0.36.1 floor/release used by CI), `bash` and `python3`; it runs offline and
 uses temporary directories and deterministic boundary stubs for external
 tools. Base `Rscript` is used for R helper tests where available (the

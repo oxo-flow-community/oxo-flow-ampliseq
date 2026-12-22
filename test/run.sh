@@ -12,16 +12,35 @@ OXO=${OXO:-oxo-flow}
 # restored on exit (success or failure), so the suite starts clean without
 # destroying real results.
 source test/lib_preserve.sh
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/oxo-ampliseq-test.XXXXXX")
+TMP=""
 TMPWF=".tmp-oxo-test-$$.oxoflow"
 cleanup_on_exit() {
     local rc=$?
-    rm -f "$TMPWF"
-    if [ -n "${TMP:-}" ]; then rm -rf "$TMP"; fi
-    restore_outputs || true
+    local restore_rc=0
+    if ! rm -f -- "$TMPWF"; then
+        echo "ERROR: test/run.sh cleanup could not remove temporary workflow copy: $TMPWF" >&2
+        if [ "$rc" -eq 0 ]; then rc=1; fi
+    fi
+    if [ -n "$TMP" ]; then
+        if ! rm -rf -- "$TMP"; then
+            echo "ERROR: test/run.sh cleanup could not remove temporary directory: $TMP" >&2
+            if [ "$rc" -eq 0 ]; then rc=1; fi
+        fi
+    fi
+    restore_outputs || restore_rc=$?
+    if [ "$restore_rc" -ne 0 ]; then
+        echo "ERROR: test/run.sh cleanup could not restore all pre-existing outputs (restore rc=$restore_rc); backup retained" >&2
+        if [ "$rc" -eq 0 ]; then
+            rc="$restore_rc"
+        fi
+    fi
     exit "$rc"
 }
 trap cleanup_on_exit EXIT
+if ! TMP=$(mktemp -d "${TMPDIR:-/tmp}/oxo-ampliseq-test.XXXXXX"); then
+    echo "ERROR: test/run.sh could not create a temporary test directory" >&2
+    exit 1
+fi
 preserve_outputs results .oxo-flow logs
 echo "==> Output preservation safety checks"
 bash test/preserve_outputs_test.sh
@@ -38,6 +57,7 @@ PY=${PYTHON:-python3}
 "$PY" test/check_no_container_directives.py
 "$PY" test/test_guard.py
 "$PY" test/test_env_pins.py
+"$PY" test/check_markdown_tables.py README.md
 
 echo "==> dry-run with default config"
 "$OXO" dry-run main.oxoflow --samples first:1 > "$TMP/dryrun-default.txt" 2>&1
