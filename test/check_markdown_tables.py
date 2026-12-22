@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
-"""Guard README Markdown tables against unescaped pipes splitting cells.
+"""Guard Markdown docs against unescaped pipes splitting table cells.
 
 Usage:
-    python3 test/check_markdown_tables.py [README.md ...]   # default: README.md
-    python3 test/check_markdown_tables.py --self-test
+    python3 test/check_markdown_tables.py [DOC.md ...]   # default: all root *.md
+    python3 test/check_markdown_tables.py --self-test [DOC.md ...]
 
 GFM splits table rows on every unescaped ``|``, including pipes inside
 backtick code spans.  This guard ignores fenced code blocks, groups contiguous
 table rows, validates the separator row, and requires every row to have the
 same cell count as its header.  It also reports any raw pipe inside a code span
 so an accidental extra delimiter can never pass unnoticed.
+
+With no file arguments it scans every top-level ``*.md`` document in the
+repository (README.md, PORTING.md, NOTICE.md), so newly added or moved docs
+are covered automatically.
 """
 from __future__ import annotations
 
+import glob
+import os
 import re
 import sys
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
 
 
@@ -192,17 +199,54 @@ def self_test():
     bad_sep = "| a | b |\n|--|\n| x | y |\n"
     issues, _ = check_text(bad_sep, "self-test-bad-sep")
     assert any("separator" in msg for _, msg in issues), issues
+    # Regression: the four legacy fidelity-table rows from README/PORTING
+    # contained raw pipes inside inline code spans.  Each broken form must be
+    # rejected and its escaped form accepted.
+    legacy_rows = [
+        ("no `ls | tr` command substitution",
+         "no `ls \\| tr` command substitution"),
+        ("`head -c2 | od -An -t u1`",
+         "`head -c2 \\| od -An -t u1`"),
+        ("`gunzip -c … | head -n 1`",
+         "`gunzip -c … \\| head -n 1`"),
+        ("`head`/`tail -n +2 | sort`",
+         "`head`/`tail -n +2 \\| sort`"),
+    ]
+    for bad_cell, good_cell in legacy_rows:
+        bad_table = (
+            "| A | B | C | D |\n|---|---|---|---|\n"
+            "| a | b | c | %s |\n" % bad_cell
+        )
+        issues, _ = check_text(bad_table, "self-test-legacy-bad")
+        assert any("code span" in msg for _, msg in issues), (bad_cell, issues)
+        assert any("cells" in msg for _, msg in issues), (bad_cell, issues)
+        good_table = (
+            "| A | B | C | D |\n|---|---|---|---|\n"
+            "| a | b | c | %s |\n" % good_cell
+        )
+        issues, _ = check_text(good_table, "self-test-legacy-good")
+        assert not issues, (good_cell, issues)
     print("PASS: check_markdown_tables self-test")
+
+
+def default_files():
+    found = sorted(glob.glob(os.path.join(REPO_ROOT, "*.md")))
+    if not found:
+        return [os.path.join(REPO_ROOT, "README.md")]
+    return found
 
 
 def main(argv):
     args = list(argv[1:])
+    self_test_only = False
     if "--self-test" in args:
         self_test()
         args = [a for a in args if a != "--self-test"]
         if not args:
-            return 0
-    files = args or ["README.md"]
+            self_test_only = True
+    if self_test_only:
+        return 0
+    files = args or default_files()
     total_issues = 0
     total_tables = 0
     for path in files:

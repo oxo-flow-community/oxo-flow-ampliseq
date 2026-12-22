@@ -13,11 +13,11 @@ OXO=${OXO:-oxo-flow}
 # destroying real results.
 source test/lib_preserve.sh
 TMP=""
-TMPWF=".tmp-oxo-test-$$.oxoflow"
+TMPWF=""
 cleanup_on_exit() {
     local rc=$?
     local restore_rc=0
-    if ! rm -f -- "$TMPWF"; then
+    if [ -n "$TMPWF" ] && ! rm -f -- "$TMPWF"; then
         echo "ERROR: test/run.sh cleanup could not remove temporary workflow copy: $TMPWF" >&2
         if [ "$rc" -eq 0 ]; then rc=1; fi
     fi
@@ -41,6 +41,19 @@ if ! TMP=$(mktemp -d "${TMPDIR:-/tmp}/oxo-ampliseq-test.XXXXXX"); then
     echo "ERROR: test/run.sh could not create a temporary test directory" >&2
     exit 1
 fi
+TMPWF="$TMP/main.oxoflow"
+# The engine resolves workflow-relative inputs against the workflow file's
+# directory, so mirror the checkout's top-level workflow inputs as symlinks in
+# the mktemp directory instead of writing a temp workflow beside the checkout
+# (which could leak into the working tree on an abnormal kill).
+for entry in assets envs scripts test; do
+    if [ -d "$PWD/$entry" ]; then
+        if ! ln -s "$PWD/$entry" "$TMP/$entry"; then
+            echo "ERROR: test/run.sh could not link $entry into temporary test directory" >&2
+            exit 1
+        fi
+    fi
+done
 preserve_outputs results .oxo-flow logs
 echo "==> Output preservation safety checks"
 bash test/preserve_outputs_test.sh
@@ -57,7 +70,9 @@ PY=${PYTHON:-python3}
 "$PY" test/check_no_container_directives.py
 "$PY" test/test_guard.py
 "$PY" test/test_env_pins.py
-"$PY" test/check_markdown_tables.py README.md
+"$PY" test/test_docs_consistency.py
+"$PY" test/check_markdown_tables.py --self-test *.md
+"$PY" test/check_documented_outputs.py --self-test README.md
 
 echo "==> dry-run with default config"
 "$OXO" dry-run main.oxoflow --samples first:1 > "$TMP/dryrun-default.txt" 2>&1

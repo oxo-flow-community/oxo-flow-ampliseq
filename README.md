@@ -32,8 +32,10 @@ the optional branches below are off by default. The fixture cohort is
 
 ### 1. Install oxo-flow
 
-Requires **oxo-flow >= 0.36.1** (tested floor; validated and CI-pinned on
-v0.36.1+b6702d36). Install the prebuilt release binary (recommended):
+Requires **oxo-flow >= 0.36.1** (tested floor; validated with the upstream
+v0.36.1 release build, tag commit `31233c53`, and CI-pinned to the x86_64
+Linux release tarball below by SHA-256). Install the prebuilt release binary
+(recommended):
 
 ```bash
 curl -fL -o oxo-flow.tar.gz \
@@ -177,12 +179,17 @@ database, add `--arg skip_taxonomy=true --arg skip_dada_taxonomy=true`.
 ### QIIME2 environment
 
 `run_qiime2` gates every QIIME2 rule (import, barplot, diversity, abundance
-exports, ANCOM, classifier). QIIME2 rules run in `envs/qiime2.yaml`, a large
-multi-hundred-package conda environment built from the official QIIME2 2026.1
-amplicon URL channel (plus conda-forge/bioconda). The engine creates the
-content-addressed environment `qiime2-<sha256(envs/qiime2.yaml)[:8]>` on first
-use; for the shipped spec the hash prefix is `0fdadae9`, i.e.
-`qiime2-0fdadae9`. Prebuilding or checking it explicitly:
+exports, ANCOM, classifier). Most `qiime2_*` rules use the large
+multi-hundred-package `envs/qiime2.yaml` conda environment, built from the
+official QIIME2 2026.1 amplicon URL channel (plus conda-forge/bioconda). Two
+exceptions reuse smaller environments: `qiime2_metadata_categories` runs its
+base-R scripts in `envs/dada2.yaml`, and the SIDLE imports
+(`qiime2_intax_sidle`, `qiime2_intree_sidle`) run in `envs/sidle.yaml`
+(which provides QIIME2 2021.4 for `q2-sidle`). The engine creates the
+content-addressed environment
+`qiime2-<sha256(envs/qiime2.yaml)[:8]>` on first use; for the shipped spec
+the hash prefix is `0fdadae9`, i.e. `qiime2-0fdadae9`. Prebuilding or checking
+it explicitly:
 
 ```bash
 # optional prebuild (requires network access to the QIIME2 URL channel);
@@ -342,8 +349,9 @@ root (`work/` holds rule scratch directories).
 - SIDLE: `results/sidle/reconstructed_merged.tsv`,
   `reconstructed_taxonomy.tsv`, `reconstructed_fragments.fasta`,
   `reconstructed_tree.{qza,nwk}`.
-- PICRUSt2: `results/picrust/{EC,KO,METACYC}_pred_metagenome_unstrat_descrip.tsv`
-  and `picrust_message.txt`.
+- PICRUSt2: `results/picrust/EC_pred_metagenome_unstrat_descrip.tsv`,
+  `KO_pred_metagenome_unstrat_descrip.tsv`,
+  `METACYC_path_abun_unstrat_descrip.tsv` and `picrust_message.txt`.
 - SBDI export: `results/SBDI/{event,dna,emof,asv-table,annotation}.tsv`.
 - R objects: `results/phyloseq/*.rds`,
   `results/treesummarizedexperiment/*.rds`.
@@ -448,7 +456,7 @@ declares the SBDI-GTDB reference for `oxo-flow report --versions-yml`.
 | `skip_barplot` | false | bool; skip the QIIME2 taxa barplot (barplot also requires `run_qiime2 = true`) |
 | `skip_taxonomy` | false | bool; gate the entire taxonomy layer (download/format, DADA2/ITS taxonomy and taxonomy-dependent consumers) |
 | `skip_dada_taxonomy` | false | bool; disable DADA2 taxonomy (use to enable an alternative taxonomy chain); also gates the default QIIME2 taxonomy import/barplot |
-| `run_qiime2` | false | bool; gate all QIIME2 rules (default `false`; requires the large `envs/qiime2.yaml` environment — see Usage) |
+| `run_qiime2` | false | bool; gate all QIIME2 rules (default `false`; requires the large `envs/qiime2.yaml` environment, with two env exceptions — see Usage) |
 
 ### ITS branch
 
@@ -627,14 +635,17 @@ backup is kept and reported and the suite exits nonzero, so it is safe to run
 in a checkout containing real outputs. `test/preserve_outputs_test.sh`
 exercises nested/invalid paths, backup and restore failure injection
 (including the real `test/run.sh`) and runs first; `test/check_markdown_tables.py`
-guards README table syntax. The suite needs `oxo-flow` (the pinned
-v0.36.1 floor/release used by CI), `bash` and `python3`; it runs offline and
-uses temporary directories and deterministic boundary stubs for external
-tools. Base `Rscript` is used for R helper tests where available (the
-subtest is skipped if R is absent).
+guards Markdown table syntax across the root docs (`README.md`, `PORTING.md`,
+`NOTICE.md`); and `test/check_documented_outputs.py` verifies that every
+output path in the README Outputs/QC map is declared by a workflow rule. The
+suite needs `oxo-flow` (the pinned v0.36.1 floor/release used by CI), `bash`
+and `python3`; it runs offline and uses temporary directories and
+deterministic boundary stubs for external tools. Base `Rscript` is used for R
+helper tests where available (the subtest is skipped if R is absent).
 
 Coverage includes: `validate`, `lint`, the tracked-file container-directive
-guard, environment-pin check, default dry-run/debug, branch-flip dry-runs
+guard, environment-pin and docs-consistency checks, documented output-path
+and Markdown-table guards, default dry-run/debug, branch-flip dry-runs
 (PPLACE, Kraken2, SINTAX, VSEARCH LCA, SIDLE), the engine plan matrix
 (readthrough, QIIME2 variants, offline skip flags, R objects/report,
 consensus), executed rule-shell tests for QIIME2/SIDLE/ITS and core DADA2

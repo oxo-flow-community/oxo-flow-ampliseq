@@ -12,12 +12,17 @@ if [ -z "$OXO" ]; then
 fi
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/oxo-ampliseq-sidle.XXXXXX")
-TMPWF=".tmp-oxo-sidle-$$.oxoflow"
+TMPWF="$TMP/main.oxoflow"
 cleanup() {
-    rm -f "$TMPWF"
-    rm -rf "$TMP"
+    rm -f -- "$TMPWF"
+    rm -rf -- "$TMP"
 }
 trap cleanup EXIT
+for entry in assets envs scripts test; do
+    if [ -d "$PWD/$entry" ]; then
+        ln -s "$PWD/$entry" "$TMP/$entry"
+    fi
+done
 
 sed -e 's/^skip_qiime = .*/skip_qiime = false/' \
     -e 's/^skip_dada_taxonomy = .*/skip_dada_taxonomy = true/' \
