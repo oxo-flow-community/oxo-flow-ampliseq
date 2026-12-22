@@ -15,8 +15,6 @@ With no file arguments it scans every top-level ``*.md`` document in the
 repository (README.md, PORTING.md, NOTICE.md), so newly added or moved docs
 are covered automatically.
 """
-from __future__ import annotations
-
 import glob
 import os
 import re
